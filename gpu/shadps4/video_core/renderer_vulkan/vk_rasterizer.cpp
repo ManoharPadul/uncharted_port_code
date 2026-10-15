@@ -8,6 +8,7 @@
 #include "bbport_toggles.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "common/debug.h"
+#include "common/uncharted_title.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
@@ -1276,11 +1277,50 @@ static bool SkipShader(u64 hash) {
     return hash && std::find(skipped.begin(), skipped.end(), hash) != skipped.end();
 }
 
+static bool ShouldDisableUnchartedDofMaskPass(const GraphicsPipeline& pipeline,
+                                              const AmdGpu::Liverpool& liverpool) {
+    const auto stages = pipeline.GetStages();
+    const auto* vertex = stages[u32(Shader::SwStage::Vertex)];
+    const auto* fragment = stages[u32(Shader::SwStage::Fragment)];
+    if (!vertex || !fragment) {
+        return false;
+    }
+
+    // Hash gate first: this helper is on the draw hot path, and only the known DOF shaders need
+    // title checks or attachment inspection.
+    const u64 fragment_hash = fragment->pgm_hash;
+    if (fragment_hash != 0x4c610459ULL && fragment_hash != 0xd05ebf63ULL) {
+        return false;
+    }
+    const bool is_u2 = Common::Uncharted::IsUncharted2ExecutableSelected();
+    const bool is_u3 = Common::Uncharted::IsUncharted3ExecutableSelected();
+    const bool known_variant =
+        (is_u2 && fragment_hash == 0x4c610459ULL) ||
+        (is_u3 && (fragment_hash == 0x4c610459ULL || fragment_hash == 0xd05ebf63ULL));
+    if (!known_variant) {
+        return false;
+    }
+
+    const auto& key = pipeline.GetGraphicsKey();
+    const auto& regs = liverpool.regs;
+    // Identify the mask by its title-specific shader pair and draw/attachment signature, not
+    // by dimensions. FSR and output-resolution presets legitimately change this target size.
+    return vertex->pgm_hash == 0xf585649dULL &&
+           regs.primitive_type == AmdGpu::PrimitiveType::QuadList && regs.num_indices == 4 &&
+           key.num_color_attachments == 1 && key.mrt_mask == 1 &&
+           key.color_buffers[0].data_format == AmdGpu::DataFormat::Format8 &&
+           key.color_buffers[0].num_format == AmdGpu::NumberFormat::Unorm;
+}
+
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                             bool is_indexed, u32 index_offset) {
     if (DrawPipe::OnStageB()) {
         FrameCapture::Poll();
         scheduler.PopPendingOperations();
+    }
+    if (ShouldDisableUnchartedDofMaskPass(*pipeline, *liverpool)) {
+        ClearUnchartedDofMask(pipeline);
+        return;
     }
     if (const auto* skip_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         skip_ps && SkipShader(skip_ps->pgm_hash)) {
@@ -1681,6 +1721,10 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     if (DrawPipe::OnStageB()) {
         FrameCapture::Poll();
         scheduler.PopPendingOperations();
+    }
+    if (ShouldDisableUnchartedDofMaskPass(*pipeline, *liverpool)) {
+        ClearUnchartedDofMask(pipeline);
+        return;
     }
     const VAddr count_address = indirect.count;
     const u32 stride = indirect.stride;
@@ -3492,6 +3536,29 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
     return true;
 }
 
+void Rasterizer::ClearUnchartedDofMask(const GraphicsPipeline* pipeline) {
+    PrepareRenderState(pipeline);
+    auto state = BeginRendering(pipeline);
+    u32 cleared_attachments{};
+    for (u32 index = 0; index < state.num_color_attachments; ++index) {
+        auto& attachment = state.color_attachments[index];
+        if (attachment.image_view == vk::ImageView{}) {
+            continue;
+        }
+        attachment.clear_value = {};
+        attachment.is_clear = 1;
+        ++cleared_attachments;
+    }
+    if (cleared_attachments == 0) {
+        ResetBindings(false);
+        return;
+    }
+
+    scheduler.BeginRendering(state);
+    scheduler.EndRendering();
+    ResetBindings(false);
+}
+
 RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
     // bbport: RenderStateMemo (see BeginMemo).
     const bool memo_on = !BbToggle::Disabled(BbToggle::RenderStateMemo) && !FrameCapture::Active();
@@ -3992,6 +4059,33 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
     return true;
 }
 
+void Rasterizer::RequestSaveDataLoadHandoff() {
+    if (!Common::Uncharted::IsUncharted2ExecutableSelected() &&
+        !Common::Uncharted::IsUncharted3ExecutableSelected()) {
+        return;
+    }
+
+    const auto handoff = [this] {
+        DrainDrawPipe();
+        scheduler.Finish();
+        ResetBindings(false);
+        ResetBindings(true);
+        const u64 ranges = buffer_cache.PrepareForGuestStateHandoff();
+        LOG_INFO(Render_Vulkan,
+                 "Uncharted save-load handoff: completed GPU writes and refreshed {} guest "
+                 "buffer ranges before loading saved state",
+                 ranges);
+    };
+
+    // SaveWorker calls this before mounting an existing save. Marshal the ownership boundary to
+    // the GPU thread and wait so later save writes cannot be overwritten by old scene work.
+    if (AmdGpu::Liverpool::OnProcessorThread()) {
+        handoff();
+    } else {
+        liverpool->SendCommand<true>(handoff);
+    }
+}
+
 bool Rasterizer::OnWriteFault(VAddr addr, bool assume_locks) {
     DrainDrawPipe();
     if (!InvalidateMemory(addr, 8, assume_locks)) {
@@ -4111,14 +4205,33 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     // per level load). The caches are changed on the command processor thread, between draws:
     // a texture freed while that thread was preparing a draw with it reached the GPU destroyed
     // (device lost reading an invalid address).
-    const auto unmap = [this, addr, size] {
+    const bool uncharted_u23 = Common::Uncharted::IsUncharted2ExecutableSelected() ||
+                               Common::Uncharted::IsUncharted3ExecutableSelected();
+    const bool movie_to_gameplay_handoff =
+        uncharted_u23 && addr == 0x1300000000ULL && size == 0x4b00000ULL;
+    const auto unmap = [this, addr, size, movie_to_gameplay_handoff] {
         DrainDrawPipe();
+        if (movie_to_gameplay_handoff) {
+            // The decoder releases this arena after its final movie submission. Complete that
+            // work before replacing guest-buffer state; no per-frame wait is introduced.
+            scheduler.Finish();
+            ResetBindings(false);
+            ResetBindings(true);
+            const u64 ranges = buffer_cache.PrepareForGuestStateHandoff();
+            LOG_INFO(Render_Vulkan,
+                     "Uncharted movie-to-gameplay handoff: completed GPU writes and refreshed {} "
+                     "guest buffer ranges before gameplay",
+                     ranges);
+        }
         buffer_cache.InvalidateMemory(addr, size, true);
         texture_cache.UnmapMemory(addr, size);
     };
     if (AmdGpu::Liverpool::OnProcessorThread()) {
         unmap();
     } else {
+        if (movie_to_gameplay_handoff) {
+            liverpool->WaitGpuIdle();
+        }
         liverpool->SendCommand<true>(unmap);
     }
     {

@@ -260,9 +260,9 @@ static void save_list(const unsigned char *param) {
            save_dialog.pick<0 ? "nothing to choose, cancelled" : save_dialog.pick ? "chose " : "new save data",
            save_dialog.pick>0 ? save_dialog.dir : "");
 }
-static ABI int32_t save_init(void) { return dialog_init(2); }
-static ABI int32_t save_term(void) { return dialog_term(2); }
-static ABI int32_t save_open(const unsigned char *param) {
+static ABI int32_t __attribute__((unused)) save_init(void) { return dialog_init(2); }
+static ABI int32_t __attribute__((unused)) save_term(void) { return dialog_term(2); }
+static ABI int32_t __attribute__((unused)) save_open(const unsigned char *param) {
     if (!dialogs[2].initialized) return DIALOG_NOT_INITIALIZED;
     if (!param) return (int32_t)0x80B80006; /* ARG_NULL */
     uint32_t mode, kind=0, buttons=0;
@@ -280,14 +280,14 @@ static ABI int32_t save_open(const unsigned char *param) {
     dialogs[2].status=2; /* RUNNING */
     return 0;
 }
-static ABI int32_t save_status(void) {
+static ABI int32_t __attribute__((unused)) save_status(void) {
     if (dialogs[2].status==2 && !save_dialog.waits) dialogs[2].status=3;
     return dialogs[2].status;
 }
 static ABI int32_t profile_result(void *result) { if (result) memset(result,0,4); return 0; }
 /* Result {mode, result, buttonId, pad, dirName*, param*, userData*}: OK / Yes. The output
  * pointers the game passes in (dirName, param) are left alone. */
-static ABI int32_t save_result(unsigned char *result) {
+static ABI int32_t __attribute__((unused)) save_result(unsigned char *result) {
     if (!result) return (int32_t)0x80B80006; /* ARG_NULL */
     if (dialogs[2].status!=3) return (int32_t)0x80B80005; /* NOT_FINISHED */
     int cancelled=save_dialog.mode==SAVE_LIST && save_dialog.pick<0;
@@ -304,10 +304,186 @@ static ABI int32_t save_result(unsigned char *result) {
 }
 static ABI int32_t save_ready(void) { return 1; }
 static ABI int32_t save_progress(int32_t target,uint32_t rate) { (void)target; (void)rate; return 0; }
-static ABI int32_t save_close(const void *param) {
+static ABI int32_t __attribute__((unused)) save_close(const void *param) {
     (void)param;
     if (dialogs[2].status==2) dialogs[2].status=3;
     return 0;
+}
+/* Interactive save UI adapter. The legacy immediate-response handlers above remain as a
+ * fallback for a GPU window that has not initialized; exports below use this adapter. */
+enum { UI_SAVE_NODATA=1, UI_SAVE_CONFIRM=2, UI_SAVE_OVERWRITE=3, UI_SAVE_NOSPACE=4,
+       UI_SAVE_PROGRESS=5, UI_SAVE_CORRUPT=6, UI_SAVE_FINISHED=7, UI_SAVE_NOSPACE_CONT=8,
+       UI_SAVE_TOO_MANY=14 };
+static struct {
+    uint32_t mode, button;
+    int waits, pick, cancelled, waiting;
+    void *user_data;
+    char dir[32];
+    int32_t user;
+    char title[16];
+    uint32_t count;
+    char names[BB_SAVEDATA_DIALOG_MAX_ITEMS][32];
+    char rows[BB_SAVEDATA_DIALOG_MAX_ITEMS][32];
+    uint8_t is_new[BB_SAVEDATA_DIALOG_MAX_ITEMS];
+    unsigned char param[SAVE_PARAM_SIZE];
+} ui_save;
+static int ui_save_show(const BbSaveDataDialogRequest *request) {
+    if (!bbgpu_savedata_dialog_open(request)) return 0;
+    ui_save.waiting=1;
+    return 1;
+}
+static void ui_save_prompt(uint32_t kind, uint32_t type, uint64_t value) {
+    BbSaveDataDialogRequest request; memset(&request,0,sizeof(request));
+    request.view=3; request.disp_type=type; snprintf(request.title,sizeof(request.title),"Save Data");
+    switch (kind) {
+    case UI_SAVE_NODATA: snprintf(request.message,sizeof(request.message),"There is no saved data."); break;
+    case UI_SAVE_CONFIRM:
+        request.view=2; request.button_type=1; request.disp_type=0;
+        snprintf(request.title,sizeof(request.title),"Confirm");
+        snprintf(request.message,sizeof(request.message),"Do you want to continue?"); break;
+    case UI_SAVE_OVERWRITE:
+        request.view=2; request.button_type=1; snprintf(request.title,sizeof(request.title),"Save");
+        snprintf(request.message,sizeof(request.message),"Do you want to overwrite the existing saved data?"); break;
+    case UI_SAVE_NOSPACE:
+    case UI_SAVE_NOSPACE_CONT:
+        snprintf(request.message,sizeof(request.message),"Not enough space (%llu blocks required).",(unsigned long long)value); break;
+    case UI_SAVE_CORRUPT: snprintf(request.message,sizeof(request.message),"The saved data is corrupted."); break;
+    case UI_SAVE_FINISHED:
+        snprintf(request.message,sizeof(request.message),"%s completed successfully.",
+                 type==1 ? "Saving" : type==2 ? "Loading" : "Deleting"); break;
+    case UI_SAVE_TOO_MANY: snprintf(request.message,sizeof(request.message),"Cannot create more saved data."); break;
+    default: snprintf(request.message,sizeof(request.message),"Save data message %u.",kind); break;
+    }
+    if (!ui_save_show(&request)) ui_save.button=1;
+}
+static void ui_save_list(const unsigned char *param) {
+    uint32_t type; const unsigned char *items;
+    memcpy(&type,param+56,4); memcpy(&items,param+72,8);
+    ui_save.pick=-1; memset(ui_save.dir,0,sizeof(ui_save.dir));
+    if (!items) { ui_save.cancelled=1; return; }
+    int32_t user; const char *title,*focus; const char (*names)[32]; uint32_t count,focus_pos; const void *new_item;
+    memcpy(&user,items,4); memcpy(&title,items+8,8); memcpy(&names,items+16,8);
+    memcpy(&count,items+24,4); memcpy(&new_item,items+32,8); memcpy(&focus_pos,items+40,4);
+    memcpy(&focus,items+48,8);
+    BbSaveDataDialogRequest request; memset(&request,0,sizeof(request));
+    request.view=1; request.disp_type=type;
+    snprintf(request.title,sizeof(request.title),"%s",type==1 ? "Save" : type==2 ? "Load" : "Delete");
+    ui_save.user=user; ui_save.count=0;
+    memset(ui_save.title,0,sizeof(ui_save.title));
+    if (title) snprintf(ui_save.title,sizeof(ui_save.title),"%.*s",15,title);
+    memset(ui_save.names,0,sizeof(ui_save.names)); memset(ui_save.rows,0,sizeof(ui_save.rows));
+    memset(ui_save.is_new,0,sizeof(ui_save.is_new));
+    const int offer_new=(type==1 && new_item);
+    if (offer_new) {
+        BbSaveDataDialogItem *item=&request.items[request.item_count++];
+        item->flags=1; snprintf(item->title,sizeof(item->title),"New Game Data");
+        snprintf(item->subtitle,sizeof(item->subtitle),"Create a new save slot"); ui_save.is_new[0]=1;
+    }
+    const uint32_t max=BB_SAVEDATA_DIALOG_MAX_ITEMS-(offer_new ? 1u : 0u);
+    for (uint32_t i=0;names && i<count && ui_save.count<max;++i) {
+        char name[33]={0}; memcpy(name,names[i],32); if (!name[0]) continue;
+        BbSaveDataDialogItem item; memset(&item,0,sizeof(item));
+        if (runtime_savedata_describe(user,title,name,item.title,sizeof(item.title),item.subtitle,sizeof(item.subtitle),
+             item.detail,sizeof(item.detail),item.date,sizeof(item.date),item.size,sizeof(item.size),NULL)) continue;
+        if (!item.title[0]) snprintf(item.title,sizeof(item.title),"Uncharted Save Data");
+        snprintf(item.dir_name,sizeof(item.dir_name),"%s",name);
+        snprintf(ui_save.names[ui_save.count],32,"%s",name);
+        const uint32_t row=request.item_count++;
+        request.items[row]=item; snprintf(ui_save.rows[row],32,"%s",name); ++ui_save.count;
+    }
+    static const int which[]={0,1,0,1,2,3,4};
+    char preferred[32]={0}; int found=-1; unsigned char tmp[SAVE_PARAM_SIZE];
+    if (!(focus_pos==0 && offer_new))
+        found=runtime_savedata_pick(user,title,(const char (*)[32])ui_save.names,ui_save.count,
+                                    focus_pos<7 ? which[focus_pos] : 2,focus,preferred,tmp);
+    if (focus_pos==0 && offer_new) request.selected_index=0;
+    else if (found>0) for (uint32_t i=0;i<request.item_count;++i)
+        if (!strncmp(request.items[i].dir_name,preferred,32)) { request.selected_index=i; break; }
+    if (!ui_save_show(&request)) {
+        if (focus_pos==0 && offer_new) ui_save.pick=0;
+        else if (found>0) ui_save.pick=runtime_savedata_pick(user,title,
+            (const char (*)[32])ui_save.names,ui_save.count,4,preferred,ui_save.dir,ui_save.param);
+        else if (offer_new) ui_save.pick=0;
+        else ui_save.cancelled=1;
+    }
+}
+static ABI int32_t ui_save_init(void) { return dialog_init(2); }
+static ABI int32_t ui_save_term(void) {
+    bbgpu_savedata_dialog_close(); ui_save.waiting=0; return dialog_term(2);
+}
+static ABI int32_t ui_save_open(const unsigned char *param) {
+    if (!dialogs[2].initialized) return DIALOG_NOT_INITIALIZED;
+    if (!param) return (int32_t)0x80B80006;
+    uint32_t mode,kind=0,buttons=0; const unsigned char *user_msg,*sys_msg; void *user_data;
+    memcpy(&mode,param+52,4); memcpy(&user_msg,param+80,8); memcpy(&sys_msg,param+88,8);
+    memcpy(&user_data,param+112,8);
+    if (mode==SAVE_USER_MSG && user_msg) memcpy(&buttons,user_msg,4);
+    if (mode==SAVE_SYSTEM_MSG && sys_msg) memcpy(&kind,sys_msg,4);
+    ui_save.mode=mode; ui_save.user_data=user_data; ui_save.button=1;
+    ui_save.cancelled=0; ui_save.waiting=0;
+    ui_save.waits=mode==SAVE_PROGRESS_BAR || (mode==SAVE_USER_MSG && buttons==2) ||
+                  (mode==SAVE_SYSTEM_MSG && kind==UI_SAVE_PROGRESS);
+    if (mode==SAVE_LIST) ui_save_list(param);
+    else if (mode==SAVE_SYSTEM_MSG && kind!=UI_SAVE_PROGRESS) {
+        uint32_t type=0; uint64_t value=0; memcpy(&type,param+56,4);
+        if (sys_msg) memcpy(&value,sys_msg+8,8); ui_save_prompt(kind,type,value);
+    } else if (mode==SAVE_USER_MSG && user_msg && buttons!=2) {
+        const char *text=NULL; memcpy(&text,user_msg+8,8);
+        BbSaveDataDialogRequest request; memset(&request,0,sizeof(request));
+        request.view=3; request.button_type=buttons; snprintf(request.title,sizeof(request.title),"Save Data");
+        snprintf(request.message,sizeof(request.message),"%s",text && *text ? text : "Continue?");
+        if (!ui_save_show(&request)) ui_save.button=1;
+    } else if (mode==SAVE_ERROR_CODE) {
+        const unsigned char *error_param; uint32_t error=0; memcpy(&error_param,param+96,8);
+        if (error_param) memcpy(&error,error_param,4);
+        BbSaveDataDialogRequest request; memset(&request,0,sizeof(request));
+        request.view=3; snprintf(request.title,sizeof(request.title),"Save Data");
+        snprintf(request.message,sizeof(request.message),"Save-data error 0x%08x.",error);
+        ui_save.cancelled=1; if (!ui_save_show(&request)) ui_save.button=1;
+    }
+    dialogs[2].status=2; return 0;
+}
+static ABI int32_t ui_save_status(void) {
+    if (dialogs[2].status==2 && ui_save.waiting) {
+        BbSaveDataDialogResult result; memset(&result,0,sizeof(result));
+        if (bbgpu_savedata_dialog_poll(&result)) {
+            ui_save.waiting=0; ui_save.button=result.button;
+            if (ui_save.mode==SAVE_LIST) {
+                const uint32_t row=result.selected_index;
+                if (!result.button || result.button==2 || row>=BB_SAVEDATA_DIALOG_MAX_ITEMS) {
+                    ui_save.pick=-1; ui_save.cancelled=1;
+                } else if (ui_save.is_new[row]) {
+                    ui_save.pick=0; memset(ui_save.dir,0,sizeof(ui_save.dir));
+                } else if (ui_save.rows[row][0]) {
+                    ui_save.pick=runtime_savedata_pick(ui_save.user,ui_save.title,
+                        (const char (*)[32])ui_save.names,ui_save.count,4,ui_save.rows[row],ui_save.dir,ui_save.param);
+                    if (ui_save.pick<0) ui_save.cancelled=1;
+                } else { ui_save.pick=-1; ui_save.cancelled=1; }
+            } else if (!result.button) ui_save.cancelled=1;
+            dialogs[2].status=3;
+        }
+    }
+    if (dialogs[2].status==2 && !ui_save.waits && !ui_save.waiting) dialogs[2].status=3;
+    return dialogs[2].status;
+}
+static ABI int32_t ui_save_result(unsigned char *result) {
+    if (!result) return (int32_t)0x80B80006;
+    if (dialogs[2].status!=3) return (int32_t)0x80B80005;
+    const int cancelled=ui_save.cancelled || (ui_save.mode==SAVE_LIST && ui_save.pick<0);
+    const uint32_t outcome=cancelled ? 1 : 0;
+    const uint32_t button=cancelled ? 0 : ui_save.button ? ui_save.button : 1;
+    memcpy(result,&ui_save.mode,4); memcpy(result+4,&outcome,4); memcpy(result+8,&button,4);
+    memcpy(result+32,&ui_save.user_data,8);
+    if (ui_save.mode==SAVE_LIST && !cancelled) {
+        char *dir; unsigned char *out_param; memcpy(&dir,result+16,8); memcpy(&out_param,result+24,8);
+        if (dir) memcpy(dir,ui_save.dir,32);
+        if (out_param && ui_save.pick>0) memcpy(out_param,ui_save.param,SAVE_PARAM_SIZE);
+    }
+    bbgpu_savedata_dialog_close(); ui_save.waiting=0; return 0;
+}
+static ABI int32_t ui_save_close(const void *param) {
+    (void)param; bbgpu_savedata_dialog_close(); ui_save.waiting=0;
+    if (dialogs[2].status==2) dialogs[2].status=3; return 0;
 }
 /* ErrorDialog param {size, errorCode, userId, reserved}: the code is what the player would see. */
 static ABI int32_t error_init(void) { return dialog_init(6); }
@@ -635,8 +811,8 @@ static const RuntimeExport exports[]={
     {"sceCommonDialogInitialize",common_init},
     {"sceMsgDialogInitialize",msg_init}, {"sceMsgDialogOpen",msg_open},
     {"sceMsgDialogUpdateStatus",msg_status}, {"sceMsgDialogTerminate",msg_term},
-    {"sceSaveDataDialogInitialize",save_init}, {"sceSaveDataDialogOpen",save_open},
-    {"sceSaveDataDialogUpdateStatus",save_status}, {"sceSaveDataDialogTerminate",save_term},
+    {"sceSaveDataDialogInitialize",ui_save_init}, {"sceSaveDataDialogOpen",ui_save_open},
+    {"sceSaveDataDialogUpdateStatus",ui_save_status}, {"sceSaveDataDialogTerminate",ui_save_term},
     {"sceNpProfileDialogInitialize",profile_init}, {"sceNpProfileDialogOpen",profile_open},
     {"sceNpProfileDialogUpdateStatus",profile_status}, {"sceNpProfileDialogTerminate",profile_term},
     {"sceNpProfileDialogGetResult",profile_result},
@@ -653,9 +829,9 @@ static const RuntimeExport exports[]={
     {"scePlayGoGetProgress",playgo_progress}, {"scePlayGoGetToDoList",playgo_todo},
     {"scePlayGoPrefetch",playgo_prefetch}, {"scePlayGoGetLanguageMask",playgo_get_languages},
     {"scePlayGoSetLanguageMask",playgo_set_languages},
-    {"sceSaveDataDialogGetStatus",save_status}, {"sceSaveDataDialogGetResult",save_result},
+    {"sceSaveDataDialogGetStatus",ui_save_status}, {"sceSaveDataDialogGetResult",ui_save_result},
     {"sceSaveDataDialogIsReadyToDisplay",save_ready}, {"sceSaveDataDialogProgressBarSetValue",save_progress},
-    {"sceSaveDataDialogClose",save_close},
+    {"sceSaveDataDialogClose",ui_save_close},
     {"sceErrorDialogInitialize",error_init}, {"sceErrorDialogOpen",error_open},
     {"sceErrorDialogUpdateStatus",error_status}, {"sceErrorDialogTerminate",error_term},
     {"sceInvitationDialogTerminate",invitation_term},

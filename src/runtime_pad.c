@@ -507,7 +507,7 @@ static void sample_host(PadData *d) {
     float mdx=0, mdy=0;
     uint32_t mouse=0;
     int wheel=0, captured=bbgpu_mouse_sample(&mdx,&mdy,&mouse,&wheel);
-    if (bbgpu_overlay_captures_input()) return; /* settings menu open: neutral input */
+    if (bbgpu_overlay_captures_input()) return; /* overlay/dialog open: neutral game input */
     /* Scripted runs (BB_PAD_FILE) ignore the player's controller and keyboard: a pad in use on
      * the same PC reached the test window (BB_PAD_HOST=1 keeps them). */
     static int scripted=-1;

@@ -3,6 +3,7 @@ __pycache__/
 user/
 *.mp4
 bbport.ini
+uncharted.ini
 fsr4_shaders/
 pgo/
 *.png
@@ -24,5 +25,6 @@ perf.data
 mods.json
 patches.json
 !launcher/bloodborne.png
+!launcher/uncharted.png
 # Official cover art: local only, never in the repository or a release
 launcher/art/

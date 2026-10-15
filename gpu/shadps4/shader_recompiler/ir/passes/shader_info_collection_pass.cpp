@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/uncharted_title.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/profile.h"
@@ -176,7 +177,12 @@ void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
         }
     }
 
-    if (!EmulatorSettings.IsDirectMemoryAccessEnabled()) {
+    // U3's matching material fragment shader requires live DMA reads even when the global
+    // direct-memory option is disabled.
+    const bool u3_gpu_material_reads = Common::Uncharted::IsUncharted3ExecutableSelected() &&
+                                       info.sw_stage == SwStage::Fragment &&
+                                       info.pgm_hash == 0xc6ee45bbULL;
+    if (!EmulatorSettings.IsDirectMemoryAccessEnabled() && !u3_gpu_material_reads) {
         info.uses_dma = false;
         info.readconst_types = Info::ReadConstType::None;
     }

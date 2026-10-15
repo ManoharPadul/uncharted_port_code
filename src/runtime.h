@@ -88,6 +88,13 @@ uintptr_t runtime_savedata_resolve(const char *name);
 void runtime_savedata_report(void);
 int runtime_savedata_pick(int32_t user, const char *title, const char (*names)[32], uint32_t count,
                           int which, const char *focus, char out[32], void *param_out);
+int runtime_savedata_describe(int32_t user, const char *title, const char *name,
+                              char *slot_title, size_t slot_title_size,
+                              char *subtitle, size_t subtitle_size,
+                              char *detail, size_t detail_size,
+                              char *date, size_t date_size,
+                              char *size_text, size_t size_text_size,
+                              void *param_out);
 void runtime_thread_attach_host(const char *name);
 uintptr_t runtime_fiber_resolve(const char *name);
 void runtime_fiber_report(void);

@@ -507,6 +507,36 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
     }
 }
 
+u64 BufferCache::PrepareForGuestStateHandoff() {
+    // Snapshot first: ReadMemory removes downloaded ranges from gpu_modified_ranges, so iterating
+    // the live set while handing each range back would skip later entries. This arena-backed cache
+    // has no per-guest-buffer objects to retire; read back its GPU-owned ranges and mark them for a
+    // complete guest upload on next use, which gives reused save/movie addresses fresh contents.
+    std::vector<std::pair<VAddr, u64>> modified_ranges;
+    gpu_modified_ranges.ForEach([&](VAddr begin, VAddr end) {
+        if (end > begin) {
+            modified_ranges.emplace_back(begin, end - begin);
+        }
+    });
+
+    for (const auto& [begin, size] : modified_ranges) {
+        VAddr cursor = begin;
+        const VAddr end = begin + size;
+        while (cursor < end) {
+            const VAddr next_arena = Common::AlignUp(cursor + 1, arena_page_size);
+            const VAddr chunk_end = std::min(end, next_arena);
+            const u64 chunk_size = chunk_end - cursor;
+            ReadMemory(cursor, chunk_size, false, true);
+            // ReadMemory preserves guest bytes changed since a shadow was captured. Force the
+            // replacement arena to upload the full range, not just pages dirtied by the save.
+            ForceUpload(cursor, chunk_size);
+            cursor = chunk_end;
+        }
+    }
+
+    return modified_ranges.size();
+}
+
 void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size) {
     boost::container::small_vector<vk::BufferCopy, 1> copies;
     u64 total_size_bytes = 0;

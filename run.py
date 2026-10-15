@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Prepares an Uncharted executable of the Nathan Drake Collection and starts bb-probe.exe.
+"""Prepares an Uncharted executable of the Nathan Drake Collection and starts uncharted-runtime.exe.
 
 BB_GAME_DIR   the game folder (CUSA02343, CUSA02320, ...; the one with eboot.bin)
 BB_EXE        u1 / u2 / u3 or an executable name (default u1: eboot.bin, the collection menu)
 BB_USER_DIR   saves and shader caches (default user/ beside this script)
-Extra arguments go to bb-probe. When the game starts another executable of the collection
+Extra arguments go to the Uncharted runtime. When the game starts another executable of the collection
 (sceSystemServiceLoadExec), that one is prepared and started in its place.
 The in-game "Apply and restart" runs this script again through BB_RESTART_COMMAND;
 `--after PID` waits for the previous game process to end first (its GPU device and memory).
 """
 import ctypes
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -62,6 +63,12 @@ def executable_name(value):
     return EXECUTABLES.get(value.lower(), value) if value else EXECUTABLES['u1']
 
 
+def guest_executable_path(value):
+    """Return the PS4 guest path used to scope Uncharted-specific renderer workarounds."""
+    name = str(value).replace('\\', '/').rsplit('/', 1)[-1]
+    return f'/app0/{name}' if name else ''
+
+
 def prepare(game, exe, out):
     """boot-linked.bin for one executable, kept until the executable or the scripts change."""
     out.mkdir(parents=True, exist_ok=True)
@@ -86,7 +93,9 @@ def main():
     env['PYTHONIOENCODING'] = 'utf-8'
     data = Path(env.get('BB_DATA_DIR', PORT))
     out_root = data / 'out'
-    env.setdefault('BB_CONFIG', str(data / 'bbport.ini'))
+    config_path = env.get('UNCHARTED_CONFIG') or env.get('BB_CONFIG') or str(data / 'uncharted.ini')
+    env.setdefault('UNCHARTED_CONFIG', config_path)
+    env.setdefault('BB_CONFIG', config_path)  # compatibility with the existing settings layer
     # Keyboard, mouse and controller bindings (the launcher's Controls page).
     env.setdefault('BB_INPUT_CONFIG', str(data / 'input.ini'))
     # The collection's renderer (all three games): the camera velocity pass of the motion blur
@@ -99,9 +108,14 @@ def main():
     if not env.get('BB_FSR411_DIR') and not (PORT / 'fsr4_411').is_dir() and (data / 'fsr4_411').is_dir():
         env['BB_FSR411_DIR'] = str(data / 'fsr4_411')
 
-    probe = Path(env['BB_PROBE']) if env.get('BB_PROBE') else find_executable('bb-probe.exe')
+    runtime = (Path(env['UNCHARTED_RUNTIME']) if env.get('UNCHARTED_RUNTIME') else
+               Path(env['BB_PROBE']) if env.get('BB_PROBE') else
+               find_executable('uncharted-runtime.exe'))
+    if not runtime:
+        runtime = find_executable('bb-probe.exe')  # legacy development-tree compatibility
+    probe = runtime
     if not probe or not probe.is_file():
-        fail('bb-probe.exe not found: build it with build.sh (MSYS2 CLANG64) or use a packaged build.')
+        fail('uncharted-runtime.exe not found: build it with build.sh (MSYS2 CLANG64) or use a packaged build.')
     # Development builds run from the MSYS2 tree: its CLANG64 DLLs (SDL3, FFmpeg, ...).
     if not (probe.parent / 'SDL3.dll').is_file():
         clang64 = Path(env.get('MSYS2_ROOT', r'C:\msys64')) / 'clang64' / 'bin'
@@ -113,7 +127,10 @@ def main():
     game = Path(env['BB_GAME_DIR'])
     if not (game / 'eboot.bin').is_file():
         fail(f'No eboot.bin in {game}.')
-    exe = executable_name(env.get('BB_EXE', ''))
+    requested_exe = env.get('BB_EXE', '')
+    exe = executable_name(requested_exe)
+    if requested_exe.lower() == 'u3' and not (game / exe).is_file():
+        exe = 'eboot.bin'  # standalone U3 dumps contain only the title eboot
     user_dir = Path(env.get('BB_USER_DIR', data / 'user')).resolve()
     user_dir.mkdir(parents=True, exist_ok=True)
     # GPU caches (shaders, pipelines) beside the saves; read before main(), so set here.
@@ -128,6 +145,20 @@ def main():
         out = out_root / Path(exe).stem.split('-')[0]
         prepare(game, exe, out)
         run_script('content_profile.py', game, '--out', out, '--sku', env.get('BB_CONTENT_SKU', 'full'))
+        try:
+            profile = json.loads((out / 'content-profile.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            profile = {}
+        title_id = (env.get('UNCHARTED_TITLE_ID') or env.get('BB_TITLE_ID') or
+                    profile.get('title_id') or '')
+        guest_executable = guest_executable_path(exe)
+        if title_id:
+            env['UNCHARTED_TITLE_ID'] = title_id
+            env['BB_TITLE_ID'] = title_id
+        # Renderer fix selectors need the guest path, not the UI's friendly `u2`/`u3` key.
+        # Keep both names for compatibility with the inherited settings/runtime layer.
+        env['UNCHARTED_EXEC_PATH'] = guest_executable
+        env['BB_EXEC_PATH'] = guest_executable
         this = ['--run'] if getattr(sys, 'frozen', False) else [str(Path(__file__).resolve())]
         env['BB_EXE'] = exe
         env['BB_RESTART_COMMAND'] = subprocess.list2cmdline([sys.executable, *this, '--after', str(os.getpid()), *args])

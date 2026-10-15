@@ -6,6 +6,7 @@
  * Metadata lives beside the directory so the guest's own files are untouched. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "../gpu/bbgpu.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -178,6 +179,11 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32
     snprintf(point,sizeof(point),"/savedata%d",slot&15);
     memcpy(result->point.data,point,strlen(point)+1);
     result->status=exists ? 0 : 1; /* CREATED */
+    if (exists && (mode & MODE_RDONLY)) {
+        /* Save loads can reuse scene image addresses. Drain renderer work and retire stale image
+         * identities before the game starts reading the selected save into guest memory. */
+        unchartedport_savedata_load_handoff();
+    }
     runtime_file_mount(result->point.data,host);
     ++mounts_done;
     pthread_mutex_unlock(&lock);
@@ -284,6 +290,60 @@ int runtime_savedata_pick(int32_t user, const char *title, const char (*names)[3
     memcpy(out,names[best],32);
     if (param_out) memcpy(param_out,&best_param,sizeof(best_param));
     return 1;
+}
+static uint64_t savedata_tree_size(const char *path, unsigned depth) {
+    if (depth > 16) return 0;
+    DIR *dir=opendir(path);
+    if (!dir) return 0;
+    uint64_t total=0;
+    for (struct dirent *entry; (entry=readdir(dir));) {
+        if (!strcmp(entry->d_name,".") || !strcmp(entry->d_name,"..")) continue;
+        char child[900];
+        int n=snprintf(child,sizeof(child),"%s/%s",path,entry->d_name);
+        if (n<0 || (size_t)n>=sizeof(child)) continue;
+        struct stat st;
+        if (stat(child,&st)) continue;
+        if (S_ISDIR(st.st_mode)) total+=savedata_tree_size(child,depth+1);
+        else if (st.st_size>0) total+=(uint64_t)st.st_size;
+    }
+    closedir(dir);
+    return total;
+}
+int runtime_savedata_describe(int32_t user, const char *title, const char *name,
+                              char *slot_title, size_t slot_title_size,
+                              char *subtitle, size_t subtitle_size,
+                              char *detail, size_t detail_size,
+                              char *date, size_t date_size,
+                              char *size_text, size_t size_text_size,
+                              void *param_out) {
+    if (!name || !valid_name(name,32)) return -1;
+    char base[600], host[680], meta[720];
+    root(user,title,base,sizeof(base));
+    snprintf(host,sizeof(host),"%s/%s",base,name);
+    snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,name);
+    struct stat st;
+    if (stat(host,&st) || !S_ISDIR(st.st_mode)) return -1;
+    Param p;
+    (void)read_param(meta,&p);
+    if (slot_title && slot_title_size)
+        snprintf(slot_title,slot_title_size,"%.*s",(int)sizeof(p.title),p.title);
+    if (subtitle && subtitle_size)
+        snprintf(subtitle,subtitle_size,"%.*s",(int)sizeof(p.subtitle),p.subtitle);
+    if (detail && detail_size)
+        snprintf(detail,detail_size,"%.*s",(int)sizeof(p.detail),p.detail);
+    if (date && date_size) {
+        const time_t when=p.mtime ? (time_t)p.mtime : st.st_mtime;
+        struct tm tm_value;
+        if (localtime_r(&when,&tm_value)) strftime(date,date_size,"%d %b, %Y %H:%M",&tm_value);
+        else snprintf(date,date_size,"Unknown date");
+    }
+    if (size_text && size_text_size) {
+        const double kib=(double)savedata_tree_size(host,0)/1024.0;
+        if (kib>=1024.0) snprintf(size_text,size_text_size,"%.2f MB",kib/1024.0);
+        else snprintf(size_text,size_text_size,"%.2f KB",kib);
+    }
+    if (param_out) memcpy(param_out,&p,sizeof(p));
+    return 0;
 }
 /* SQL-LIKE pattern: % any run, _ one character. */
 static int like(const char *s, const char *p) {

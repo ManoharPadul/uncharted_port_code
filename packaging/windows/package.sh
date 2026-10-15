@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Builds dist/uncharted-windows/ (and dist/uncharted-windows.zip): Uncharted.exe (the launcher,
-# frozen with PyInstaller so players need no Python), Play Uncharted.exe, bb-probe.exe with the
+# frozen with PyInstaller so players need no Python), Play Uncharted.exe and Uncharted runtime files with the
 # MSYS2 CLANG64 DLLs it needs, the preparation scripts and run.py. Run from an MSYS2 CLANG64
 # shell after `bash build.sh`. Freezing uses a Windows Python 3.10+ (python.org; WINPYTHON
 # overrides) and a private venv in out/pyenv with PyInstaller and Pillow.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/../.."
 source ./msys2-env.sh
-[[ -f out/bb-probe.exe && -f out/bb-gpu-capabilities.exe && -f out/bb-play.exe ]] || { echo 'Build first: bash build.sh' >&2; exit 1; }
+[[ -f out/uncharted-runtime.exe && -f out/uncharted-gpu-capabilities.exe && -f out/uncharted-play.exe ]] || { echo 'Build first: bash build.sh' >&2; exit 1; }
 
 # A Windows Python (not MSYS2's) for PyInstaller.
 python=${WINPYTHON:-}
@@ -26,7 +26,7 @@ out/pyenv/Scripts/python.exe -m pip install -q --disable-pip-version-check pyins
 # The scripts run inside Uncharted.exe (--script): the standard modules they import come along.
 hidden=()
 for module in argparse base64 collections hashlib json re shutil struct tempfile zlib ctypes.wintypes \
-              uncharted_art uncharted_fonts uncharted_widgets bbport_steam PIL.ImageTk; do
+              uncharted_art uncharted_fonts uncharted_widgets uncharted_steam PIL.ImageTk; do
     hidden+=(--hidden-import "$module")
 done
 out/pyenv/Scripts/python.exe -m PyInstaller --noconfirm --clean --log-level WARN --windowed \
@@ -44,14 +44,14 @@ dest=out/stage/uncharted-windows
 rm -rf -- out/stage
 mkdir -p "$dest/bin" "$dest/launcher" "$dest/scripts"
 cp -r out/pyi-dist/Uncharted/. "$dest/"
-llvm-strip -o "$dest/Play Uncharted.exe" out/bb-play.exe
+llvm-strip -o "$dest/Play Uncharted.exe" out/uncharted-play.exe
 cp launcher/uncharted.ico launcher/uncharted.png "$dest/launcher/"
 # The executables without debug information (out/ keeps the symbols for crash reports).
-for exe in bb-probe.exe bb-gpu-capabilities.exe; do
+for exe in uncharted-runtime.exe uncharted-gpu-capabilities.exe; do
     llvm-strip --strip-debug -o "$dest/bin/$exe" "out/$exe"
 done
 # Every DLL the executables load from the CLANG64 tree (SDL3, FFmpeg, Vulkan loader, ...).
-ldd "$dest/bin/bb-probe.exe" "$dest/bin/bb-gpu-capabilities.exe" |
+ldd "$dest/bin/uncharted-runtime.exe" "$dest/bin/uncharted-gpu-capabilities.exe" |
     awk '/\/clang64\/bin\// {print $3}' | sort -u | while read -r dll; do
         cp -u "$dll" "$dest/bin/"
     done
@@ -64,12 +64,12 @@ cp packaging/windows/licenses/*.txt "$dest/licenses/" 2>/dev/null || true
 # FSR 4 (the v07 INT8 model) when its assets are in fsr4_shaders/ (tools/fetch_fsr4_assets.sh).
 if [[ -d fsr4_shaders ]]; then cp -r fsr4_shaders "$dest/"; fi
 # DLSS and DLSS Frame Generation (NVIDIA RTX): the MSVC-built bridge and NVIDIA's runtimes, next
-# to bb-probe.exe (packaging/windows/build_dlss.sh). Without them those options stay unavailable.
-if [[ -f out/bbport_dlss.dll && -f out/nvngx_dlss.dll ]]; then
-    cp out/bbport_dlss.dll out/nvngx_dlss.dll "$dest/bin/"
+# to the Uncharted runtime (packaging/windows/build_dlss.sh). Without them those options stay unavailable.
+if [[ -f out/uncharted_dlss.dll && -f out/nvngx_dlss.dll ]]; then
+    cp out/uncharted_dlss.dll out/nvngx_dlss.dll "$dest/bin/"
     if [[ -f out/nvngx_dlssg.dll ]]; then cp out/nvngx_dlssg.dll "$dest/bin/"; fi
     cp out/NVIDIA-DLSS-LICENSE.txt "$dest/licenses/"
-    cp gpu/dlss_bridge/LICENSE.txt "$dest/licenses/bbport_dlss-LICENSE.txt"
+    cp gpu/dlss_bridge/LICENSE.txt "$dest/licenses/uncharted_dlss-LICENSE.txt"
 else
     echo "DLSS bridge not built (packaging/windows/build_dlss.sh): no DLSS in this package" >&2
 fi
@@ -95,7 +95,10 @@ if [[ ${running:-0} != 0 ]]; then
     echo "dist/uncharted-windows is in use ($running processes): not refreshed; the zip is ready." >&2
 else
     mkdir -p "$play"
-    find "$play" -mindepth 1 -maxdepth 1 ! -name user ! -name out ! -name art ! -name bbport.ini \
+    if [[ -f "$play/bbport.ini" && ! -f "$play/uncharted.ini" ]]; then
+        mv "$play/bbport.ini" "$play/uncharted.ini"
+    fi
+    find "$play" -mindepth 1 -maxdepth 1 ! -name user ! -name out ! -name art ! -name uncharted.ini \
         ! -name input.ini ! -name last_run.log -exec rm -rf {} +
     cp -r "$dest/." "$play/"
 fi

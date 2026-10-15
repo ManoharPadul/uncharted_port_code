@@ -15,17 +15,13 @@ import json
 import os
 from pathlib import Path
 import queue
-import re
 import runpy
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.request
-import webbrowser
-import zipfile
 
 FROZEN = getattr(sys, 'frozen', False)
 PORT_DIR = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent.parent
@@ -35,14 +31,9 @@ DATA_DIR = Path(os.environ.get('BB_DATA_DIR', PORT_DIR))
 CONFIG_DIR = Path(os.environ.get('APPDATA', Path.home())) / 'uncharted-launcher'
 CONFIG_FILE = CONFIG_DIR / 'settings.json'
 NAME = 'Uncharted'
-AUTHOR = 'SuperMedo'
-# This build; GitHub release tags are v<VERSION> (their digits are compared).
-VERSION = '0.3.3'
-RELEASES_API = 'https://api.github.com/repos/Supermedo/uncharted_pc/releases/latest'
-RELEASES_PAGE = 'https://github.com/Supermedo/uncharted_pc/releases/latest'
-UPDATE_DIR = Path(tempfile.gettempdir()) / 'uncharted-update'
-# Never copied over an installation by an update (the package does not hold them either).
-USER_FILES = ('user', 'out', 'art', 'bbport.ini', 'input.ini', 'last_run.log')
+AUTHOR = 'Manohar Padul (Mindro)'
+# Launcher version displayed in the sidebar.
+VERSION = '0.0.1 beta'
 MAX_LOG_LINES = 6000
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
@@ -64,6 +55,7 @@ PRESENT_MODES = [('Mailbox', 'Mailbox (low latency, no tearing)'), ('Fifo', 'FIF
 # the prerecorded cutscenes keep 60 frames per second at every setting.
 FRAME_RATES = [('60', '60 FPS (as on PS4)'), ('120', '120 FPS'), ('144', '144 FPS (experimental)'),
                ('165', '165 FPS (experimental)'), ('240', '240 FPS (experimental)')]
+READBACKS = [('', 'Relaxed (default)'), ('0', 'Off'), ('2', 'Precise')]
 # The games render 1920x1080; the window (or the screen in fullscreen) gets that image scaled
 # to its size: FSR 1 (EASU) or bilinear, then RCAS sharpening (BB_RCAS_ATTENUATION, lower
 # is sharper).
@@ -134,11 +126,12 @@ RESERVED_KEYS = {'Insert': 'Insert opens the in-game settings menu.',
 
 APP_DEFAULTS = {'game_dir': '', 'user_dir': '', 'start': 'u1', 'language': '1', 'player_name': '',
                 'fullscreen': False, 'present_mode': 'Mailbox', 'frame_rate': '60', 'show_fps': False,
+                'readbacks': '',
                 'window_size': '1920x1080', 'scaler': 'fsr1', 'sharpening': '500',
                 'anti_aliasing': 'off', 'aa_sharpness': '0.2', 'frame_generation': 'off',
                 'frame_gen_multiplier': '2', 'extra_env': '', 'close_on_play': False,
                 'mouse_look': True, 'mouse_sensitivity': '1.0', 'mouse_invert_y': False,
-                'pad_invert_y': False, 'key_bindings': {}, 'pad_bindings': {}, 'check_updates': True}
+                'pad_invert_y': False, 'key_bindings': {}, 'pad_bindings': {}}
 
 
 def _(text):
@@ -201,11 +194,21 @@ def load_json(path, default):
 
 
 def ini_path():
-    return Path(os.environ.get('BB_CONFIG', DATA_DIR / 'bbport.ini'))
+    configured = os.environ.get('UNCHARTED_CONFIG') or os.environ.get('BB_CONFIG')
+    if configured:
+        return Path(configured)
+    path = DATA_DIR / 'uncharted.ini'
+    legacy = DATA_DIR / 'bbport.ini'
+    if not path.exists() and legacy.is_file():
+        try:
+            legacy.replace(path)
+        except OSError:
+            return legacy
+    return path
 
 
 def set_ini(key, value):
-    """bbport.ini (read by the game; the in-game menu edits it): one key rewritten in place."""
+    """uncharted.ini (read by the game; the in-game menu edits it): one key rewritten in place."""
     path = ini_path()
     try:
         lines = path.read_text(encoding='utf-8').splitlines()
@@ -289,12 +292,24 @@ def write_input_ini(s):
 
 def game_environment(s, start=None):
     env = dict(os.environ)
+    executable = str(start or s['start'])
+    game = game_info(s['game_dir']) or {}
+    title_id = str(game.get('id') or '')
+    config = str(ini_path())
+    env['UNCHARTED_CONFIG'] = config
+    env['BB_CONFIG'] = config  # compatibility for existing runtime settings code
     try:
         env['BB_INPUT_CONFIG'] = str(write_input_ini(s))
     except OSError:
         pass
     env['BB_GAME_DIR'] = s['game_dir']
-    env['BB_EXE'] = start or s['start']
+    env['BB_EXE'] = executable
+    # Renderer compatibility fixes are selected by the actual title/executable. Keep the old
+    # BB_* names for existing runtime hooks while making the Uncharted names canonical.
+    env['UNCHARTED_EXEC_PATH'] = executable
+    env['UNCHARTED_TITLE_ID'] = title_id
+    env['BB_EXEC_PATH'] = executable
+    env['BB_TITLE_ID'] = title_id
     if s['user_dir']:
         env['BB_USER_DIR'] = s['user_dir']
     env['BB_LANGUAGE'] = s['language']
@@ -313,6 +328,8 @@ def game_environment(s, start=None):
     env['BB_FSR_SHARPNESS'] = str(s.get('aa_sharpness') or '0')
     env['BB_FRAME_GEN'] = str(s.get('frame_generation') or 'off')
     env['BB_FRAME_GEN_MULTIPLIER'] = str(s.get('frame_gen_multiplier') or '2')
+    if s.get('readbacks'):
+        env['UNCHARTED_READBACKS'] = str(s['readbacks'])
     for item in str(s['extra_env']).split():
         if '=' in item:
             key, value = item.split('=', 1)
@@ -323,17 +340,17 @@ def game_environment(s, start=None):
 
 
 # ---------------------------------------------------------------------------------------------
-# Surfaces: near-black base, raised panels, Uncharted gold accent.
+# Surfaces: charcoal panels and the GoW launcher's blood-red accent, with Uncharted artwork.
 
-BG, PANEL, SURFACE, CARD, LINE = '#08090a', '#0c0d0f', '#0f1012', '#17181b', '#26282c'
-TEXT, MUTED, GOLD, GOLD_HI, GOLD_DIM = '#f3efe6', '#8e8a82', '#e7c36a', '#f3d78a', '#a88942'
-CARD_HI = '#202226'
+BG, PANEL, SURFACE, CARD, LINE = '#0d0b0b', '#161212', '#161212', '#1d1717', '#2a2222'
+TEXT, MUTED, GOLD, GOLD_HI, GOLD_DIM = '#e6e0d8', '#8a817a', '#a4161a', '#c81e25', '#742024'
+CARD_HI = '#261d1d'
 COLORS = {'surface': SURFACE, 'card': CARD, 'card_hi': CARD_HI, 'line': LINE, 'text': TEXT, 'muted': MUTED,
           'gold': GOLD, 'gold_hi': GOLD_HI, 'track': '#2c2e33', 'knob': '#9a958b', 'knob_on': '#f7f1e2',
-          'button': '#25272b', 'button_hi': '#30333a'}
+          'button': '#241919', 'button_hi': '#351b1d'}
 # Sidebar icons (Segoe Fluent Icons on Windows 11, Segoe MDL2 Assets on Windows 10).
-NAV_ICONS = {'play': '\ue768', 'game': '\ue7fc', 'display': '\ue7f4', 'controls': '\ue765',
-             'advanced': '\ue713', 'log': '\ue8a5'}
+NAV_ICONS = {'play': '\ue768', 'graphics': '\ue7f4', 'performance': '\ue9d9', 'game': '\ue7fc',
+             'advanced': '\ue713'}
 RUST, RUST_HI = GOLD, GOLD_HI
 
 
@@ -350,7 +367,6 @@ class Launcher:
         self.banner_key = self.banner_scaled = self.cover_image = None
         self.card_hot = None
         self.info = None
-        self.update_box = None
         root.title(f'{NAME} — The Nathan Drake Collection for Windows · by {AUTHOR}')
         root.configure(bg=BG)
         self.dpi = root.winfo_fpixels('1i') / 96.0
@@ -363,8 +379,6 @@ class Launcher:
         self.show('play')
         root.protocol('WM_DELETE_WINDOW', self.close)
         root.after(100, self.drain_output)
-        if self.app.get('check_updates', True):
-            threading.Thread(target=self.check_update, daemon=True).start()
 
     def px(self, size):
         return int(size * self.dpi)
@@ -567,7 +581,10 @@ class Launcher:
         self.ttk.Entry(holder, textvariable=var, width=54).pack(side='left')
 
         def browse():
-            chosen = self.filedialog.askdirectory(title=prompt, initialdir=var.get() or str(PORT_DIR))
+            current = Path(var.get()).expanduser() if var.get() else PORT_DIR
+            if not current.is_dir():
+                current = PORT_DIR if PORT_DIR.is_dir() else Path.cwd()
+            chosen = self.filedialog.askdirectory(title=prompt, initialdir=str(current), mustexist=True)
             if chosen:
                 var.set(str(Path(chosen)))
         self.pill(holder, _('Browse…'), browse, padding=(14, 6)).pack(side='left', padx=(8, 0))
@@ -584,7 +601,7 @@ class Launcher:
         shell.pack(fill='both', expand=True, padx=self.px(18), pady=(self.px(14), 0))
         head = tk.Frame(shell, bg=SURFACE)
         head.pack(fill='x', padx=self.px(26), pady=(self.px(18), self.px(14)))
-        tk.Label(head, text=title, bg=SURFACE, fg=TEXT, font=self.font_title).pack(anchor='w')
+        tk.Label(head, text=title.upper(), bg=SURFACE, fg=GOLD_HI, font=self.font_brand_lg).pack(anchor='w')
         tk.Label(head, text=subtitle, bg=SURFACE, fg=MUTED, font=self.font_ui).pack(anchor='w', pady=(2, 0))
         # The page body scrolls when it is taller than the window (Display holds many options).
         body = tk.Frame(shell, bg=SURFACE)
@@ -648,8 +665,9 @@ class Launcher:
                  anchor='w').pack(anchor='w', padx=18, pady=(1, 16))
         tk.Frame(side, bg=LINE, height=1).pack(fill='x', padx=18, pady=(0, 14))
         self.nav, self.nav_pills, self.nav_icons, self.nav_marks, self.current_page = {}, {}, {}, {}, None
-        for name, title in (('play', _('Play')), ('game', _('Game')), ('display', _('Display')),
-                            ('controls', _('Controls')), ('advanced', _('Advanced')), ('log', _('Log'))):
+        for name, title in (('play', _('Home')), ('graphics', _('Graphics')),
+                            ('performance', _('Performance')), ('game', _('Game')),
+                            ('advanced', _('Advanced'))):
             row = tk.Frame(side, bg=BG, cursor='hand2')
             row.pack(fill='x', padx=(0, 12), pady=2)
             mark = tk.Frame(row, bg=BG, width=self.px(3))
@@ -674,7 +692,7 @@ class Launcher:
             self.nav[name], self.nav_pills[name], self.nav_marks[name] = item, pill, mark
         tk.Frame(side, bg=BG).pack(fill='both', expand=True)
         self.side = side
-        self.side_note = tk.Label(side, text=_('Native port: the original PS4 game code runs directly on Windows.'),
+        self.side_note = tk.Label(side, text=_('Customized by Manohar Padul (Mindro).\nBased on SuperMedo’s Uncharted PC port.'),
                                   bg=BG, fg=MUTED, font=('Segoe UI', 9), justify='left',
                                   wraplength=side_w - 36)
         self.side_note.pack(anchor='w', padx=18, pady=(0, 18))
@@ -706,6 +724,7 @@ class Launcher:
         self.build_play()
         self.build_game()
         self.build_display()
+        self.build_performance()
         self.build_controls()
         self.build_advanced()
         self.build_log()
@@ -713,9 +732,9 @@ class Launcher:
 
     def _nav_style(self, name, active=False, hover=False):
         if active:
-            bg, fg, icon = '#17181b', TEXT, GOLD
+            bg, fg, icon = '#211819', TEXT, GOLD_HI
         elif hover:
-            bg, fg, icon = '#111214', TEXT, TEXT
+            bg, fg, icon = '#191314', TEXT, TEXT
         else:
             bg, fg, icon = BG, MUTED, MUTED
         self.nav_pills[name].configure(bg=bg)
@@ -753,42 +772,36 @@ class Launcher:
         self.hero = tk.Canvas(page, height=self.px(260), bg=SURFACE, highlightthickness=0, bd=0)
         self.hero.pack(fill='x')
         self.hero.bind('<Configure>', self._sync_hero_height)
-        shell = tk.Frame(page, bg=SURFACE)
-        shell.pack(fill='both', expand=True, padx=self.px(22), pady=(self.px(6), self.px(10)))
-        head = tk.Frame(shell, bg=SURFACE)
-        head.pack(fill='x', padx=self.px(22), pady=(self.px(14), self.px(8)))
-        tk.Label(head, text=_('Library'), bg=SURFACE, fg=TEXT,
-                 font=('Segoe UI Semibold', 14)).pack(side='left')
-        tk.Label(head, text=_('Double-click a cover to launch'), bg=SURFACE, fg=MUTED,
-                 font=self.font_ui_sm).pack(side='right')
-        cards = tk.Frame(shell, bg=SURFACE)
-        cards.pack(fill='x', padx=self.px(14), pady=(0, self.px(6)))
-        self.cards, self.card_images = {}, {}
-        for column, (key, _title, _subtitle, _exe) in enumerate(GAMES):
-            cards.columnconfigure(column, weight=1, uniform='games')
-            card = tk.Canvas(cards, height=self.px(460), bg=SURFACE, highlightthickness=0, bd=0, cursor='hand2')
-            card.grid(row=0, column=column, sticky='nsew', padx=(0 if column == 0 else 18, 0))
-            card.bind('<Configure>', lambda _e, k=key: self.draw_card(k))
-            card.bind('<Button-1>', lambda _e, k=key: self.var('start').set(k))
-            card.bind('<Double-Button-1>', lambda _e, k=key: (self.var('start').set(k), self.play()))
-            card.bind('<Enter>', lambda _e, k=key: self._card_hover(k))
-            card.bind('<Leave>', lambda _e, k=key: self._card_hover(None))
-            self.cards[key] = card
-        cards.bind('<Configure>', self.fit_posters)
-        tk.Frame(shell, bg=SURFACE, height=1).pack(fill='x', padx=self.px(22), pady=(self.px(4), self.px(8)))
-        row = tk.Frame(shell, bg=SURFACE)
-        row.pack(fill='x', padx=self.px(22), pady=(0, self.px(8)))
+        shell = ttk.Frame(page, padding=(self.px(28), self.px(14), self.px(28), self.px(12)))
+        shell.pack(fill='both', expand=True)
+        ttk.Label(shell, text=_('Quick settings').upper(), style='Section.TLabel').grid(
+            row=0, column=0, columnspan=4, sticky='w')
+        tk.Frame(shell, bg=LINE, height=1).grid(row=1, column=0, columnspan=4, sticky='we', pady=(2, 8))
+        for col in (1, 3):
+            shell.columnconfigure(col, weight=1)
+        games = [(key, f'{_(title)}  ·  {_(subtitle)}') for key, title, subtitle, _exe in GAMES]
+        ttk.Label(shell, text=_('Game'), style='Shell.TLabel').grid(
+            row=2, column=0, sticky='w', pady=7, padx=(0, 12))
+        self.choice(shell, 'start', games, width=34).grid(row=2, column=1, sticky='ew', padx=(0, 28))
+        ttk.Label(shell, text=_('Frame rate'), style='Shell.TLabel').grid(
+            row=2, column=2, sticky='w', pady=7, padx=(0, 12))
+        self.choice(shell, 'frame_rate', FRAME_RATES, width=24).grid(row=2, column=3, sticky='ew')
+        ttk.Label(shell, text=_('Window size'), style='Shell.TLabel').grid(
+            row=3, column=0, sticky='w', pady=7, padx=(0, 12))
+        self.choice(shell, 'window_size', WINDOW_SIZES, width=34).grid(row=3, column=1, sticky='ew', padx=(0, 28))
+        ttk.Label(shell, text=_('Presentation'), style='Shell.TLabel').grid(
+            row=3, column=2, sticky='w', pady=7, padx=(0, 12))
+        self.choice(shell, 'present_mode', PRESENT_MODES, width=24).grid(row=3, column=3, sticky='ew')
+        row = ttk.Frame(shell)
+        row.grid(row=4, column=0, columnspan=4, sticky='ew', pady=(12, 4))
         self.toggle(row, self.var('fullscreen'), SURFACE).pack(side='left')
-        fullscreen = tk.Label(row, text=_('Fullscreen'), bg=SURFACE, fg=TEXT, font=self.font_ui, cursor='hand2')
-        fullscreen.pack(side='left', padx=(self.px(10), 0))
-        fullscreen.bind('<Button-1>', lambda _e: self.var('fullscreen').set(not self.var('fullscreen').get()))
+        ttk.Label(row, text=_('Fullscreen')).pack(side='left', padx=(8, 20))
         self.pill(row, _('Add to Steam'), self.add_to_steam, background=SURFACE, padding=(14, 6)).pack(
-            side='left', padx=(self.px(24), 0))
-        self.pill(row, _('Desktop shortcut'), self.shortcut, background=SURFACE, padding=(14, 6)).pack(
-            side='left', padx=(self.px(8), 0))
+            side='left', padx=(0, 8))
+        self.pill(row, _('Desktop shortcut'), self.shortcut, background=SURFACE, padding=(14, 6)).pack(side='left')
         self.ready = tk.Label(shell, text='', bg=SURFACE, fg=MUTED, font=self.font_ui_sm,
                               wraplength=self.px(820), justify='left')
-        self.ready.pack(anchor='w', padx=self.px(22), pady=(0, self.px(16)))
+        self.ready.grid(row=5, column=0, columnspan=4, sticky='w', pady=(8, 0))
         self.var('start').trace_add('write', lambda *_a: self.refresh())
 
     def fit_posters(self, _event=None):
@@ -945,6 +958,7 @@ class Launcher:
 
     def build_game(self):
         f = self.page('game', _('Game'), _('Your own decrypted dump of the collection (CUSA02343, CUSA02320, …).'))
+        self.game_inner = f
         self.folder(f, 'game_dir', _('Game folder'), _('The folder with eboot.bin'),
                     _('The folder with eboot.bin, big2-ps4_Shipping.elf and big3-ps4_Shipping.elf.'),
                     on_change=self.refresh)
@@ -957,16 +971,8 @@ class Launcher:
         self.row(f, _('Player name'), name, _('Shown where the game uses the PSN name.'))
 
     def build_display(self):
-        f = self.page('display', _('Display'), _('How the game window is shown.'))
+        f = self.page('graphics', _('Graphics'), _('Resolution, image quality and presentation.'))
         self.check(f, 'fullscreen', _('Fullscreen'))
-        self.row(f, _('Presentation'), self.choice(f, 'present_mode', PRESENT_MODES, 34),
-                 _('Mailbox shows each frame as soon as it is ready without tearing; FIFO waits for the display.'))
-        refresh = display_refresh_rate()
-        hint = _('Gameplay keeps its normal speed at every setting; the cutscene videos always play at '
-                 '60 FPS. Above your display\'s refresh rate use Mailbox or Immediate.')
-        if refresh:
-            hint += ' ' + _('Your display runs at {} Hz.').format(refresh)
-        self.row(f, _('Frame rate'), self.choice(f, 'frame_rate', FRAME_RATES, 34), hint)
         self.section(f, _('Resolution'))
         self.row(f, _('Window size'), self.choice(f, 'window_size', WINDOW_SIZES, 34),
                  _('The games render at 1920 × 1080. A larger window, or fullscreen on a 1440p or 4K '
@@ -982,6 +988,21 @@ class Launcher:
                    'smoother edges and less shimmering than the games\' own. DLSS needs a GeForce RTX; '
                    'FSR 4 runs best on a Radeon RX 7000/9000 or a GeForce RTX 40/50.'))
         self.row(f, _('Anti-aliasing sharpness'), self.choice(f, 'aa_sharpness', AA_SHARPNESS, 34))
+        self.check(f, 'show_fps', _('Show the FPS counter'))
+
+    def build_performance(self):
+        f = self.page('performance', _('Performance'), _('Frame pacing, frame generation and speed options.'))
+        self.row(f, _('Presentation'), self.choice(f, 'present_mode', PRESENT_MODES, 34),
+                 _('Mailbox shows each frame as soon as it is ready without tearing; FIFO waits for the display.'))
+        refresh = display_refresh_rate()
+        hint = _('Gameplay keeps its normal speed at every setting; the cutscene videos always play at '
+                 '60 FPS. Above your display\'s refresh rate use Mailbox or Immediate.')
+        if refresh:
+            hint += ' ' + _('Your display runs at {} Hz.').format(refresh)
+        self.row(f, _('Frame rate'), self.choice(f, 'frame_rate', FRAME_RATES, 34), hint)
+        self.row(f, _('GPU readbacks'), self.choice(f, 'readbacks', READBACKS, 34),
+                 _('Relaxed is the default and keeps GPU-written geometry available to CPU readers. '
+                   'Off may cause stale or broken character geometry; Precise can add synchronization stalls.'))
         self.section(f, _('Frame generation'))
         hint = _('Frames made between two of the game\'s, for smoother motion: 60 FPS shows as 120. '
                  'Use Mailbox or Immediate presentation and a display of at least that refresh rate. '
@@ -993,11 +1014,11 @@ class Launcher:
         self.row(f, _('Multiplier'), self.choice(f, 'frame_gen_multiplier', FRAME_GEN_MULTIPLIERS, 34),
                  _('FSR 3 makes one frame (2×). DLSS makes up to three on a GeForce RTX 50 (4×), '
                    'one on an RTX 40.'))
-        self.check(f, 'show_fps', _('Show the FPS counter'))
 
     def build_controls(self):
-        f = self.page('controls', _('Controls'),
-                      _('Keyboard, mouse and controller. They work together; changes apply when the game starts.'))
+        f = self.game_inner
+        self.section(f, _('Controls'), top=20)
+        self.note(f, _('Keyboard, mouse and controller. Changes apply when the game starts.'), top=2)
         self.key_buttons = {}
         self.capturing = None
         self.section(f, _('Mouse'), top=6)
@@ -1158,15 +1179,14 @@ class Launcher:
         self.pill(holder, _('Clear shader cache'), self.clear_cache).pack(side='left')
         self.pill(holder, _('Open the saves folder'),
                   lambda: self.open_path(self.var('user_dir').get(), 'user_dir')).pack(side='left', padx=(8, 0))
-        self.section(f, _('Updates'))
-        self.check(f, 'check_updates', _('Look for a new version when the launcher starts'))
-        card = self.target(f)
-        holder = self.tk.Frame(card, bg=CARD)
-        holder.grid(row=self.next_row(card), column=0, columnspan=2, sticky='w', pady=(12, 0))
-        self.pill(holder, _('Check for updates'),
-                  lambda: threading.Thread(target=self.check_update, args=(True,), daemon=True).start()
-                  ).pack(side='left')
-        self.pill(holder, _('Releases page'), lambda: webbrowser.open(RELEASES_PAGE)).pack(side='left', padx=(8, 0))
+        self.section(f, _('Diagnostics'))
+        self.note(f, _('Runtime output and errors are available in the log.'), top=2)
+        holder = self.tk.Frame(self.target(f), bg=CARD)
+        holder.grid(row=self.next_row(self.target(f)), column=0, columnspan=2, sticky='w', pady=(12, 0))
+        self.pill(holder, _('Open log'), lambda: self.show('log')).pack(side='left')
+        self.section(f, _('Credits'))
+        self.note(f, _('Customized by Manohar Padul (Mindro). The Windows port is based on SuperMedo’s '
+                       'Uncharted PC project; third-party notices are in the bundled licenses.'), top=2)
 
     def build_log(self):
         tk = self.tk
@@ -1177,6 +1197,8 @@ class Launcher:
         head = tk.Frame(shell, bg=SURFACE)
         head.pack(fill='x', padx=self.px(26), pady=(self.px(18), self.px(14)))
         tk.Label(head, text=_('Log'), bg=SURFACE, fg=TEXT, font=self.font_title).pack(side='left')
+        self.pill(head, _('Back to Advanced'), lambda: self.show('advanced'), background=SURFACE,
+                  padding=(12, 6)).pack(side='right', padx=(8, 0))
         self.pill(head, _('Copy'), self.copy_log, background=SURFACE, padding=(16, 6)).pack(side='right')
         body = tk.Frame(shell, bg=SURFACE)
         body.pack(fill='both', expand=True, padx=self.px(26), pady=(0, self.px(8)))
@@ -1193,7 +1215,7 @@ class Launcher:
         self.info = game_info(self.var('game_dir').get())
         info = self.info
         start = self.var('start').get()
-        for key in self.cards:
+        for key in getattr(self, 'cards', {}):
             self.draw_card(key)
         if not info:
             ready = _('Choose the game folder (the one with eboot.bin) on the Game page.')
@@ -1295,7 +1317,7 @@ class Launcher:
                     stripped = item.strip()
                     if stripped.startswith(('STOP:', 'ERROR', 'GPU crash: the', 'Fault:')) or \
                             ('failed' in stripped and not stripped.startswith('GPU [')) or \
-                            stripped.startswith(('No eboot.bin', 'Set BB_GAME_DIR', 'bb-probe.exe not found')):
+                            stripped.startswith(('No eboot.bin', 'Set BB_GAME_DIR', 'uncharted-runtime.exe not found')):
                         if not self.last_problem or stripped.startswith(('STOP:', 'GPU crash')):
                             self.last_problem = stripped
                     if 'Entering original x86-64 code' in item:
@@ -1340,94 +1362,6 @@ class Launcher:
             path.mkdir(parents=True, exist_ok=True)
         os.startfile(str(path))
 
-    # ---- updates -------------------------------------------------------------------------------
-    def check_update(self, manual=False):
-        """Helper thread: asks GitHub for the newest release and offers it when it is newer."""
-        try:
-            version, url, page = latest_release()
-        except (OSError, ValueError, KeyError) as failure:
-            if manual:
-                self.ui_calls.put(lambda error=failure: self.messagebox.showerror(
-                    NAME, _('Could not check for updates: {}').format(error)))
-            return
-
-        def show():
-            if version_tuple(version) > version_tuple(VERSION):
-                self.offer_update(version, url, page)
-            elif manual:
-                self.messagebox.showinfo(NAME, _('You have the latest version ({}).').format(VERSION))
-        self.ui_calls.put(show)
-
-    def offer_update(self, version, url, page):
-        if self.update_box:
-            return
-        tk = self.tk
-        text = _('Version {} is available.').format(version)
-        box = tk.Frame(self.side, bg=CARD, highlightthickness=1, highlightbackground=GOLD_DIM)
-        self.update_label = tk.Label(box, text=text, bg=CARD, fg=GOLD, font=self.font_ui_md,
-                                     wraplength=self.px(190), justify='left')
-        self.update_label.pack(anchor='w', padx=12, pady=(10, 8))
-        buttons = tk.Frame(box, bg=CARD)
-        buttons.pack(anchor='w', padx=12, pady=(0, 12))
-        self.update_button = self.pill(buttons, _('Update'), lambda: self.install_update(version, url, page),
-                                       kind='primary', padding=(14, 6))
-        self.update_button.pack(side='left')
-        self.pill(buttons, _("What's new"), lambda: webbrowser.open(page), padding=(12, 6)).pack(
-            side='left', padx=(6, 0))
-        box.pack(fill='x', padx=18, pady=(0, 14), before=self.side_note)
-        self.update_box = box
-        if not self.process:
-            self.status.configure(text=text, fg=GOLD)
-
-    def install_update(self, version, url, page):
-        if self.process:
-            self.messagebox.showinfo(NAME, _('Close the game before updating.'))
-            return
-        if not FROZEN or not url:  # a source tree updates with git
-            webbrowser.open(page)
-            return
-        if not self.messagebox.askyesno(NAME, _(
-                'Install version {} now? The launcher closes, installs it and opens again. Saves and settings '
-                'are kept.').format(version)):
-            return
-        self.update_button.configure(state='disabled')
-
-        def progress(percent):
-            self.update_label.configure(text=_('Downloading version {}… {}%').format(version, percent))
-
-        def work():
-            try:
-                shutil.rmtree(UPDATE_DIR, ignore_errors=True)
-                UPDATE_DIR.mkdir(parents=True, exist_ok=True)
-                archive = UPDATE_DIR / 'update.zip'
-                request = urllib.request.Request(url, headers={'User-Agent': 'uncharted-launcher'})
-                with urllib.request.urlopen(request, timeout=60) as response, open(archive, 'wb') as out:
-                    total, done, shown = int(response.headers.get('Content-Length') or 0), 0, -1
-                    while chunk := response.read(1 << 20):
-                        out.write(chunk)
-                        done += len(chunk)
-                        percent = done * 100 // total if total else 0
-                        if percent != shown:
-                            shown = percent
-                            self.ui_calls.put(lambda p=percent: progress(p))
-                with zipfile.ZipFile(archive) as package:
-                    package.extractall(UPDATE_DIR / 'new')
-                archive.unlink()
-                new = next((p.parent for p in (UPDATE_DIR / 'new').rglob('Uncharted.exe')), None)
-                if not new:
-                    raise OSError('Uncharted.exe is missing from the download')
-                # The new launcher copies itself over this installation once this one has closed.
-                subprocess.Popen([str(new / 'Uncharted.exe'), '--install-update', str(PORT_DIR), str(os.getpid())],
-                                 cwd=str(new), stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
-                self.ui_calls.put(self.close)
-            except (OSError, zipfile.BadZipFile) as failure:
-                def failed(error=failure):
-                    self.update_button.configure(state='normal')
-                    self.update_label.configure(text=_('Version {} is available.').format(version))
-                    self.messagebox.showerror(NAME, _('Update failed: {}').format(error))
-                self.ui_calls.put(failed)
-        threading.Thread(target=work, daemon=True).start()
-
     def clear_cache(self):
         if self.process:
             return
@@ -1455,9 +1389,9 @@ class Launcher:
 
     def add_to_steam(self):
         """The collection in the Steam library (a non-Steam game that starts Uncharted.exe --play)."""
-        import bbport_steam
-        steam = bbport_steam.steam_folder()
-        configs = bbport_steam.user_configs(steam) if steam else []
+        import uncharted_steam
+        steam = uncharted_steam.steam_folder()
+        configs = uncharted_steam.user_configs(steam) if steam else []
         if not configs:
             self.messagebox.showerror(NAME, _('Steam was not found on this PC (or nobody has signed in to it yet).'))
             return
@@ -1468,14 +1402,14 @@ class Launcher:
             exe, options = (pythonw if pythonw.exists() else Path(sys.executable)), f'"{Path(__file__).resolve()}" --play'
         self.collect()
         restart = False
-        if bbport_steam.steam_running():
+        if uncharted_steam.steam_running():
             if not self.messagebox.askyesno(NAME, _('Steam has to close while the game is added; it starts '
                                                     'again afterwards. Close Steam now?')):
                 return
             subprocess.Popen([str(steam / 'steam.exe'), '-shutdown'], creationflags=NO_WINDOW)
             for _i in range(60):
                 time.sleep(0.5)
-                if not bbport_steam.steam_running():
+                if not uncharted_steam.steam_running():
                     break
             else:
                 self.messagebox.showerror(NAME, _('Steam did not close. Close it yourself and try again.'))
@@ -1485,12 +1419,12 @@ class Launcher:
         title = 'Uncharted: The Nathan Drake Collection'
         try:
             for config in configs:
-                bbport_steam.add_shortcut(config / 'shortcuts.vdf', title, str(exe), str(PORT_DIR), str(exe), options)
+                uncharted_steam.add_shortcut(config / 'shortcuts.vdf', title, str(exe), str(PORT_DIR), str(exe), options)
                 # Library pictures (cover, header, hero) from the box art of the player's game folder.
                 try:
                     import uncharted_art
                     uncharted_art.steam_artwork(self.app['game_dir'], config / 'grid',
-                                                bbport_steam.shortcut_id(f'"{exe}"', title))
+                                                uncharted_steam.shortcut_id(f'"{exe}"', title))
                 except Exception:  # pictures are a nicety: the shortcut works without them
                     pass
         except (OSError, ValueError) as error:
@@ -1530,48 +1464,6 @@ class GameJob:
             self.handle = None
 
 
-def version_tuple(text):
-    return tuple(int(number) for number in re.findall(r'\d+', text or ''))
-
-
-def latest_release():
-    """(version, zip URL, page URL) of the newest GitHub release."""
-    request = urllib.request.Request(RELEASES_API, headers={'Accept': 'application/vnd.github+json',
-                                                            'User-Agent': 'uncharted-launcher'})
-    with urllib.request.urlopen(request, timeout=15) as response:
-        release = json.load(response)
-    version = '.'.join(re.findall(r'\d+', release['tag_name']))
-    url = next((asset['browser_download_url'] for asset in release.get('assets', [])
-                if asset.get('name', '').lower().endswith('.zip')), None)
-    return version, url, release.get('html_url') or RELEASES_PAGE
-
-
-def install_update(target, wait_pid):
-    """--install-update TARGET PID, run by the downloaded version from its temporary folder:
-    waits for the old launcher to close, copies this version over TARGET (never the saves,
-    settings or art) and starts it."""
-    target = Path(target)
-    kernel = ctypes.windll.kernel32
-    handle = kernel.OpenProcess(0x00100000, False, int(wait_pid))  # SYNCHRONIZE
-    if handle:
-        kernel.WaitForSingleObject(handle, 60000)
-        kernel.CloseHandle(handle)
-    ignore = shutil.ignore_patterns(*USER_FILES)
-    for attempt in range(30):
-        try:
-            shutil.copytree(PORT_DIR, target, dirs_exist_ok=True, ignore=ignore)
-            break
-        except OSError:  # a file still in use: the old launcher is closing
-            time.sleep(1)
-    else:
-        ctypes.windll.user32.MessageBoxW(None, _('Could not install the update. Download it from the '
-                                                 'releases page.'), NAME, 0x10)
-        webbrowser.open(RELEASES_PAGE)
-        return 1
-    subprocess.Popen([str(target / 'Uncharted.exe')], cwd=str(target))
-    return 0
-
-
 def play_without_window(settings):
     """--play: the game with the saved settings (shortcuts, Steam); output to the console when
     there is one and to <saves folder>/last_run.log."""
@@ -1596,10 +1488,6 @@ def main():
     args = sys.argv[1:]
     if args and args[0] in ('--run', '--script'):
         sys.exit(run_role(args))
-    if args[:1] == ['--install-update'] and len(args) == 3:
-        sys.exit(install_update(args[1], args[2]))
-    if FROZEN and UPDATE_DIR not in PORT_DIR.parents:
-        shutil.rmtree(UPDATE_DIR, ignore_errors=True)  # what a finished update left behind
     settings = {**APP_DEFAULTS, **load_json(CONFIG_FILE, {})}
     if '--play' in args and (Path(settings['game_dir'] or '.') / 'eboot.bin').is_file():
         sys.exit(play_without_window(settings))

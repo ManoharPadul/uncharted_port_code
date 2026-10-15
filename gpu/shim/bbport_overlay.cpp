@@ -8,9 +8,16 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <mutex>
+#include <vector>
 
 #include <SDL3/SDL.h>
+#include <png.h>
+#include <vk_mem_alloc.h>
 #include "bbport_settings.h"
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
@@ -51,12 +58,245 @@ namespace {
 std::mutex imgui_mutex; // the ImGui context: window thread (input) and present thread
 bool initialized = false;
 std::atomic<bool> menu_open{false};
+std::atomic<bool> savedata_open{false};
+BbSaveDataDialogRequest savedata_request{};
+BbSaveDataDialogResult savedata_result{};
+bool savedata_result_ready = false;
+bool savedata_confirm_yes = true;
+bool savedata_left_stick_x_latched = false;
+bool savedata_left_stick_y_latched = false;
 bool l3_down = false, r3_down = false;
 bool dirty = false; // settings changed while open: saved on close
 // The game's text dialog (SetTextEntry), guarded by imgui_mutex.
 bool text_entry_active = false;
 std::string text_entry_prompt, text_entry_text;
 float base_scale = 1.0f;
+std::string selected_game_folder;
+struct GameIconTexture {
+    VmaAllocator allocator{};
+    VkDevice device{};
+    VkImage image{};
+    VmaAllocation allocation{};
+    VkImageView view{};
+    VkDescriptorSet descriptor{};
+    u32 width{}, height{};
+};
+GameIconTexture game_icon;
+
+void DestroyGameIcon() {
+    if (game_icon.descriptor) {
+        ImGui_ImplVulkan_RemoveTexture(game_icon.descriptor);
+        game_icon.descriptor = VK_NULL_HANDLE;
+    }
+    if (game_icon.view && game_icon.device) {
+        vk::Device{game_icon.device}.destroyImageView(static_cast<VkImageView>(game_icon.view));
+        game_icon.view = VK_NULL_HANDLE;
+    }
+    if (game_icon.image && game_icon.allocation && game_icon.allocator) {
+        vmaDestroyImage(game_icon.allocator, game_icon.image, game_icon.allocation);
+        game_icon.image = VK_NULL_HANDLE;
+        game_icon.allocation = nullptr;
+    }
+    game_icon.width = game_icon.height = 0;
+}
+
+bool LoadGameArtwork(const Vulkan::Instance& instance) {
+    if (selected_game_folder.empty()) return false;
+    const std::filesystem::path path = std::filesystem::path(selected_game_folder) / "sce_sys" / "pic0.png";
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) {
+        std::printf("Overlay: no game artwork at %s\\sce_sys\\pic0.png\n", selected_game_folder.c_str());
+        return false;
+    }
+    const std::streamoff file_size = file.tellg();
+    constexpr std::streamoff MaxArtworkBytes = 32 * 1024 * 1024;
+    if (file_size <= 0 || file_size > MaxArtworkBytes) {
+        std::printf("Overlay: game artwork has invalid size (%lld bytes)\n", static_cast<long long>(file_size));
+        return false;
+    }
+    std::vector<uint8_t> encoded(static_cast<size_t>(file_size));
+    file.seekg(0, std::ios::beg);
+    if (!file.read(reinterpret_cast<char*>(encoded.data()), file_size)) {
+        std::printf("Overlay: could not read selected game's pic0.png\n");
+        return false;
+    }
+
+    png_image decoded{};
+    decoded.version = PNG_IMAGE_VERSION;
+    if (!png_image_begin_read_from_memory(&decoded, encoded.data(), encoded.size()) ||
+        !decoded.width || !decoded.height || decoded.width > 4096 || decoded.height > 4096) {
+        png_image_free(&decoded);
+        std::printf("Overlay: selected game's pic0.png is not a supported PNG\n");
+        return false;
+    }
+    decoded.format = PNG_FORMAT_RGBA;
+    const u32 width = decoded.width, height = decoded.height;
+    const VkDeviceSize upload_size = VkDeviceSize(width) * VkDeviceSize(height) * 4;
+    std::vector<png_byte> pixels(static_cast<size_t>(upload_size));
+    if (!png_image_finish_read(&decoded, nullptr, pixels.data(), 0, nullptr)) {
+        png_image_free(&decoded);
+        std::printf("Overlay: could not decode selected game's pic0.png\n");
+        return false;
+    }
+    png_image_free(&decoded);
+    const vk::Device device = instance.GetDevice();
+    game_icon.allocator = instance.GetAllocator();
+    game_icon.device = static_cast<VkDevice>(device);
+
+    VkBuffer staging_buffer{};
+    VmaAllocation staging_allocation{};
+    VmaAllocationInfo staging_info{};
+    const VkBufferCreateInfo buffer_info{
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = upload_size,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    const VmaAllocationCreateInfo host_allocation_info{
+        .flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+        .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+    };
+    VkResult result = vmaCreateBuffer(game_icon.allocator, &buffer_info, &host_allocation_info,
+                                      &staging_buffer, &staging_allocation, &staging_info);
+    if (result != VK_SUCCESS || !staging_info.pMappedData) {
+        if (staging_buffer) vmaDestroyBuffer(game_icon.allocator, staging_buffer, staging_allocation);
+        std::printf("Overlay: could not allocate staging memory for the game icon (%d)\n", result);
+        return false;
+    }
+    std::memcpy(staging_info.pMappedData, pixels.data(), static_cast<size_t>(upload_size));
+    result = vmaFlushAllocation(game_icon.allocator, staging_allocation, 0, upload_size);
+    if (result != VK_SUCCESS) {
+        vmaDestroyBuffer(game_icon.allocator, staging_buffer, staging_allocation);
+        std::printf("Overlay: could not flush staging memory for the game icon (%d)\n", result);
+        return false;
+    }
+
+    const VkImageCreateInfo image_info{
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .extent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    const VmaAllocationCreateInfo image_allocation_info{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    result = vmaCreateImage(game_icon.allocator, &image_info, &image_allocation_info,
+                            &game_icon.image, &game_icon.allocation, nullptr);
+    if (result != VK_SUCCESS) {
+        vmaDestroyBuffer(game_icon.allocator, staging_buffer, staging_allocation);
+        std::printf("Overlay: could not allocate Vulkan image for the game icon (%d)\n", result);
+        return false;
+    }
+
+    vk::ImageViewCreateInfo view_info{
+        .image = static_cast<vk::Image>(game_icon.image),
+        .viewType = vk::ImageViewType::e2D,
+        .format = vk::Format::eR8G8B8A8Unorm,
+        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+    };
+    auto [view_result, view] = device.createImageView(view_info);
+    if (view_result != vk::Result::eSuccess) {
+        vmaDestroyBuffer(game_icon.allocator, staging_buffer, staging_allocation);
+        DestroyGameIcon();
+        std::printf("Overlay: could not create game icon image view (%s)\n", vk::to_string(view_result).c_str());
+        return false;
+    }
+    game_icon.view = static_cast<VkImageView>(view);
+
+    const vk::CommandPoolCreateInfo pool_info{
+        .flags = vk::CommandPoolCreateFlagBits::eTransient,
+        .queueFamilyIndex = instance.GetGraphicsQueueFamilyIndex(),
+    };
+    auto [pool_result, pool] = device.createCommandPool(pool_info);
+    if (pool_result != vk::Result::eSuccess) {
+        vmaDestroyBuffer(game_icon.allocator, staging_buffer, staging_allocation);
+        DestroyGameIcon();
+        std::printf("Overlay: could not create game icon upload command pool (%s)\n", vk::to_string(pool_result).c_str());
+        return false;
+    }
+    const vk::CommandBufferAllocateInfo command_info{
+        .commandPool = pool,
+        .level = vk::CommandBufferLevel::ePrimary,
+        .commandBufferCount = 1,
+    };
+    auto [command_result, commands] = device.allocateCommandBuffers(command_info);
+    if (command_result != vk::Result::eSuccess || commands.empty()) {
+        device.destroyCommandPool(pool);
+        vmaDestroyBuffer(game_icon.allocator, staging_buffer, staging_allocation);
+        DestroyGameIcon();
+        std::printf("Overlay: could not allocate game icon upload command buffer (%s)\n", vk::to_string(command_result).c_str());
+        return false;
+    }
+    const vk::CommandBuffer command = commands.front();
+    const vk::CommandBufferBeginInfo begin_info{.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit};
+    result = static_cast<VkResult>(command.begin(begin_info));
+    if (result == VK_SUCCESS) {
+        const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+        const vk::ImageMemoryBarrier to_transfer{
+            .srcAccessMask = {},
+            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eTransferDstOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = static_cast<vk::Image>(game_icon.image),
+            .subresourceRange = range,
+        };
+        command.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe,
+                                vk::PipelineStageFlagBits::eTransfer, {}, {}, {}, to_transfer);
+        command.copyBufferToImage(static_cast<vk::Buffer>(staging_buffer),
+                                  static_cast<vk::Image>(game_icon.image),
+                                  vk::ImageLayout::eTransferDstOptimal,
+                                  vk::BufferImageCopy{.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                                                      .imageExtent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1}});
+        const vk::ImageMemoryBarrier to_sample{
+            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .dstAccessMask = vk::AccessFlagBits::eShaderRead,
+            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = static_cast<vk::Image>(game_icon.image),
+            .subresourceRange = range,
+        };
+        command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                vk::PipelineStageFlagBits::eFragmentShader, {}, {}, {}, to_sample);
+        result = static_cast<VkResult>(command.end());
+    }
+    if (result == VK_SUCCESS) {
+        const vk::SubmitInfo submit{.commandBufferCount = 1, .pCommandBuffers = &command};
+        result = static_cast<VkResult>(instance.GetGraphicsQueue().submit(submit, {}));
+        if (result == VK_SUCCESS)
+            result = static_cast<VkResult>(instance.GetGraphicsQueue().waitIdle());
+    }
+    device.freeCommandBuffers(pool, command);
+    device.destroyCommandPool(pool);
+    vmaDestroyBuffer(game_icon.allocator, staging_buffer, staging_allocation);
+    if (result != VK_SUCCESS) {
+        DestroyGameIcon();
+        std::printf("Overlay: game icon upload failed (%d)\n", result);
+        return false;
+    }
+
+    game_icon.descriptor = ImGui_ImplVulkan_AddTexture(game_icon.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (!game_icon.descriptor) {
+        DestroyGameIcon();
+        std::printf("Overlay: could not register game icon with ImGui\n");
+        return false;
+    }
+    game_icon.width = static_cast<u32>(width);
+    game_icon.height = static_cast<u32>(height);
+    std::printf("Overlay: loaded selected game's pic0.png (%ux%u) from %s\n",
+                game_icon.width, game_icon.height, path.string().c_str());
+    return true;
+}
+
+
 
 // Present rate for the FPS counter.
 std::chrono::steady_clock::time_point last_present{};
@@ -424,7 +664,7 @@ void Menu() {
         keep_open = false;
     }
     ImGui::SameLine();
-    ImGui::TextDisabled("Настройки сохраняются в bbport.ini");
+    ImGui::TextDisabled("Настройки сохраняются в uncharted.ini");
     ImGui::End();
     if (!keep_open) {
         SetOpen(false);
@@ -479,6 +719,11 @@ void FpsCounter() {
 }
 
 } // namespace
+
+void SetGameFolder(const std::string& game_folder) {
+    std::scoped_lock lock{imgui_mutex};
+    selected_game_folder = game_folder;
+}
 
 void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) {
     std::scoped_lock lock{imgui_mutex};
@@ -537,6 +782,7 @@ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) 
         return;
     }
     initialized = true;
+    LoadGameArtwork(instance);
     std::printf("Overlay: menu ready (Insert or L3+R3)\n");
 }
 
@@ -555,12 +801,264 @@ void UpdateTextInput(SDL_Window* window) {
     }
 }
 
+namespace {
+
+void FinishSaveDataDialog(uint32_t button) {
+    savedata_result.completed = 1;
+    savedata_result.accepted = button == 1;
+    savedata_result.selected_index = savedata_request.selected_index;
+    savedata_result.button = button;
+    savedata_result_ready = true;
+    savedata_open = false;
+    ImGui::GetIO().MouseDrawCursor = menu_open;
+}
+
+void CancelSaveDataDialog() {
+    if (savedata_request.view == 2 || savedata_request.button_type == 1) {
+        FinishSaveDataDialog(2);
+    } else {
+        FinishSaveDataDialog(0);
+    }
+}
+
+void AcceptSaveDataDialog() {
+    if (!savedata_open) return;
+    if (savedata_request.view == 1) {
+        const uint32_t index = savedata_request.selected_index;
+        if (index >= savedata_request.item_count) return;
+        const bool is_new = (savedata_request.items[index].flags & 1u) != 0;
+        if ((savedata_request.disp_type == 1 && !is_new) || savedata_request.disp_type == 3) {
+            savedata_request.view = 2;
+            savedata_request.button_type = 1;
+            savedata_confirm_yes = false;
+            std::snprintf(savedata_request.message, sizeof(savedata_request.message), "%s",
+                          savedata_request.disp_type == 1
+                              ? "Do you want to overwrite the existing saved data?"
+                              : "Do you want to delete the selected saved data?");
+            return;
+        }
+        FinishSaveDataDialog(1);
+    } else if (savedata_request.view == 2 || savedata_request.button_type == 1) {
+        FinishSaveDataDialog(savedata_confirm_yes ? 1u : 2u);
+    } else {
+        FinishSaveDataDialog(1);
+    }
+}
+
+void MoveSaveDataSelection(int delta) {
+    if (!savedata_open) return;
+    if (savedata_request.view == 2 ||
+        (savedata_request.view != 1 && savedata_request.button_type == 1)) {
+        savedata_confirm_yes = !savedata_confirm_yes;
+        return;
+    }
+    if (!savedata_request.item_count) return;
+    int index = static_cast<int>(savedata_request.selected_index) + delta;
+    const int count = static_cast<int>(savedata_request.item_count);
+    if (index < 0) index = count - 1;
+    if (index >= count) index = 0;
+    savedata_request.selected_index = static_cast<uint32_t>(index);
+}
+
+void SaveDataDialogUi() {
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const float scale = base_scale;
+    const ImVec2 margin(22.0f * scale, 22.0f * scale);
+    const bool confirmation = savedata_request.view == 2;
+    ImVec2 pos(viewport->WorkPos.x + margin.x, viewport->WorkPos.y + margin.y);
+    ImVec2 size(viewport->WorkSize.x - 2.0f * margin.x,
+                viewport->WorkSize.y - 2.0f * margin.y);
+    if (confirmation) {
+        size = ImVec2(std::min(viewport->WorkSize.x - 2.0f * margin.x, 920.0f * scale),
+                      std::min(viewport->WorkSize.y - 2.0f * margin.y, 390.0f * scale));
+        pos = ImVec2(viewport->WorkPos.x + (viewport->WorkSize.x - size.x) * 0.5f,
+                     viewport->WorkPos.y + (viewport->WorkSize.y - size.y) * 0.5f);
+        ImGui::GetBackgroundDrawList()->AddRectFilled(
+            viewport->Pos, ImVec2(viewport->Pos.x + viewport->Size.x,
+                                  viewport->Pos.y + viewport->Size.y), IM_COL32(0, 0, 0, 170));
+    }
+    ImGui::SetNextWindowPos(pos, ImGuiCond_Always);
+    ImGui::SetNextWindowSize(size, ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(0.97f);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.025f, 0.025f, 0.03f, 0.97f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 2.0f * scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f * scale, 14.0f * scale));
+    ImGui::Begin("##uncharted_savedata", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
+    ImGui::SetWindowFontScale(1.2f);
+    ImGui::TextUnformatted(savedata_request.title[0] ? savedata_request.title : "Save Data");
+    ImGui::SetWindowFontScale(1.0f);
+    ImGui::Separator();
+
+    ImGui::BeginChild("##savedata_content", ImVec2(0.0f, -38.0f * scale), false,
+                      ImGuiWindowFlags_NoBackground);
+    if (savedata_request.view == 1) {
+        for (uint32_t i = 0; i < savedata_request.item_count; ++i) {
+            ImGui::PushID(static_cast<int>(i));
+            const auto& item = savedata_request.items[i];
+            const bool clicked = ImGui::Selectable("##save_slot", false,
+                ImGuiSelectableFlags_AllowDoubleClick, ImVec2(ImGui::GetContentRegionAvail().x, 78.0f * scale));
+            const bool double_clicked = ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0);
+            if (clicked) savedata_request.selected_index = i;
+            const ImVec2 lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
+            ImDrawList* draw = ImGui::GetWindowDrawList();
+            const bool selected = i == savedata_request.selected_index;
+            draw->AddRectFilled(lo, hi, selected ? IM_COL32(38, 43, 52, 255) : IM_COL32(30, 30, 31, 255));
+            draw->AddRect(lo, hi, selected ? IM_COL32(48, 139, 255, 255) : IM_COL32(12, 12, 13, 255),
+                          2.0f * scale, 0, selected ? 2.0f * scale : 1.0f);
+            const float tile_w = 142.0f * scale;
+            const ImVec2 icon_lo(lo.x + 8.0f * scale, lo.y + 7.0f * scale);
+            const ImVec2 icon_hi(icon_lo.x + tile_w, hi.y - 7.0f * scale);
+            draw->AddRectFilled(icon_lo, icon_hi, IM_COL32(8, 8, 9, 255));
+            const ImVec2 center((icon_lo.x + icon_hi.x) * 0.5f, (icon_lo.y + icon_hi.y) * 0.5f);
+            if (!(item.flags & 1u) && game_icon.descriptor && game_icon.width && game_icon.height) {
+                const float image_scale = std::min((icon_hi.x - icon_lo.x) / game_icon.width,
+                                                   (icon_hi.y - icon_lo.y) / game_icon.height);
+                const ImVec2 image_size(game_icon.width * image_scale, game_icon.height * image_scale);
+                const ImVec2 image_lo(center.x - image_size.x * 0.5f, center.y - image_size.y * 0.5f);
+                const ImVec2 image_hi(image_lo.x + image_size.x, image_lo.y + image_size.y);
+                const ImTextureRef texture{static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(game_icon.descriptor))};
+                draw->AddImage(texture, image_lo, image_hi);
+            } else {
+                draw->AddCircleFilled(center, 22.0f * scale, IM_COL32(157, 143, 105, 255), 32);
+                draw->AddCircle(center, 18.0f * scale, IM_COL32(235, 222, 185, 255), 32, 1.0f * scale);
+                const char* badge = (item.flags & 1u) ? "NEW" : "SAVE";
+                const ImVec2 badge_size = ImGui::CalcTextSize(badge);
+                draw->AddText(ImVec2(center.x - badge_size.x * 0.5f, center.y - badge_size.y * 0.5f),
+                              IM_COL32(245, 240, 224, 255), badge);
+            }
+            const float tx = icon_hi.x + 12.0f * scale, ty = lo.y + 6.0f * scale;
+            draw->AddText(ImVec2(tx, ty), IM_COL32(232, 234, 238, 255),
+                          item.title[0] ? item.title : "Uncharted Save Data");
+            if (item.subtitle[0]) draw->AddText(ImVec2(tx, ty + 20.0f * scale),
+                IM_COL32(220, 220, 224, 255), item.subtitle);
+            char metadata[96];
+            std::snprintf(metadata, sizeof(metadata), "%s    %s", item.date, item.size);
+            draw->AddText(ImVec2(tx, ty + (item.subtitle[0] ? 40.0f : 22.0f) * scale),
+                          IM_COL32(205, 208, 214, 255), metadata);
+            if (item.detail[0]) draw->AddText(ImVec2(tx, ty + 58.0f * scale),
+                IM_COL32(220, 220, 224, 255), item.detail);
+            if (double_clicked) AcceptSaveDataDialog();
+            ImGui::Spacing();
+            ImGui::PopID();
+        }
+        if (!savedata_request.item_count) ImGui::TextDisabled("No saved data found.");
+    } else {
+        ImGui::Spacing();
+        if (savedata_request.view == 2 && savedata_request.selected_index < savedata_request.item_count) {
+            const auto& item = savedata_request.items[savedata_request.selected_index];
+            ImGui::BeginChild("##savedata_selected", ImVec2(-1.0f, 76.0f * scale), true,
+                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+            ImGui::TextUnformatted(item.title[0] ? item.title : "Uncharted Save Data");
+            ImGui::TextDisabled("%s    %s", item.date, item.size);
+            ImGui::EndChild();
+        }
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 12.0f * scale);
+        ImGui::SetWindowFontScale(1.1f);
+        ImGui::TextWrapped("%s", savedata_request.message[0] ? savedata_request.message : "Continue?");
+        ImGui::SetWindowFontScale(1.0f);
+        if (savedata_request.view == 2 || savedata_request.button_type == 1) {
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_Button, savedata_confirm_yes
+                ? ImVec4(0.10f, 0.30f, 0.52f, 1.0f) : ImVec4(0.12f, 0.12f, 0.14f, 1.0f));
+            if (ImGui::Button("Yes", ImVec2(100.0f * scale, 34.0f * scale))) FinishSaveDataDialog(1);
+            ImGui::PopStyleColor();
+            ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Button, !savedata_confirm_yes
+                ? ImVec4(0.10f, 0.30f, 0.52f, 1.0f) : ImVec4(0.12f, 0.12f, 0.14f, 1.0f));
+            if (ImGui::Button("No", ImVec2(100.0f * scale, 34.0f * scale))) FinishSaveDataDialog(2);
+            ImGui::PopStyleColor();
+        } else if (savedata_request.button_type == 0 || savedata_request.button_type == 3) {
+            if (ImGui::Button("OK", ImVec2(100.0f * scale, 34.0f * scale))) AcceptSaveDataDialog();
+        }
+    }
+    ImGui::EndChild();
+    ImGui::Separator();
+    ImGui::TextDisabled("D-pad / arrows: select    X / Enter: confirm    O / Esc: back");
+    ImGui::SameLine();
+    if (savedata_request.view == 1 && savedata_request.item_count) {
+        const char* action = savedata_request.disp_type == 1 ? "Save" :
+                             savedata_request.disp_type == 2 ? "Load" : "Delete";
+        if (ImGui::Button(action)) AcceptSaveDataDialog();
+        ImGui::SameLine();
+    }
+    if (ImGui::Button("Back")) CancelSaveDataDialog();
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor();
+}
+
+} // namespace
+
 bool HandleEvent(const SDL_Event& event) {
     std::scoped_lock lock{imgui_mutex};
     if (!initialized) {
         return false;
     }
     ImGuiIO& io = ImGui::GetIO();
+    if (savedata_open) {
+        switch (event.type) {
+        case SDL_EVENT_KEY_DOWN:
+            if (!event.key.repeat) {
+                if (event.key.key == SDLK_UP || event.key.key == SDLK_LEFT) MoveSaveDataSelection(-1);
+                else if (event.key.key == SDLK_DOWN || event.key.key == SDLK_RIGHT) MoveSaveDataSelection(1);
+                else if (event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER ||
+                         event.key.key == SDLK_SPACE) AcceptSaveDataDialog();
+                else if (event.key.key == SDLK_ESCAPE || event.key.key == SDLK_BACKSPACE) CancelSaveDataDialog();
+            }
+            return true;
+        case SDL_EVENT_KEY_UP:
+            return true;
+        case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
+            const u8 button = event.gbutton.button;
+            if (button == SDL_GAMEPAD_BUTTON_DPAD_UP || button == SDL_GAMEPAD_BUTTON_DPAD_LEFT ||
+                button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) MoveSaveDataSelection(-1);
+            else if (button == SDL_GAMEPAD_BUTTON_DPAD_DOWN || button == SDL_GAMEPAD_BUTTON_DPAD_RIGHT ||
+                     button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) MoveSaveDataSelection(1);
+            else if (button == SDL_GAMEPAD_BUTTON_SOUTH) AcceptSaveDataDialog();
+            else if (button == SDL_GAMEPAD_BUTTON_EAST || button == SDL_GAMEPAD_BUTTON_BACK)
+                CancelSaveDataDialog();
+            return true;
+        }
+        case SDL_EVENT_GAMEPAD_BUTTON_UP:
+        case SDL_EVENT_TEXT_INPUT:
+            return true;
+        case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
+            constexpr Sint16 engage = 16000, release = 8000;
+            const Sint16 value = event.gaxis.value;
+            bool* latched = event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX ? &savedata_left_stick_x_latched
+                           : event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY ? &savedata_left_stick_y_latched : nullptr;
+            if (latched) {
+                if ((value <= -engage || value >= engage) && !*latched) {
+                    MoveSaveDataSelection(value < 0 ? -1 : 1);
+                    *latched = true;
+                } else if (value > -release && value < release) {
+                    *latched = false;
+                }
+            }
+            return true;
+        }
+        case SDL_EVENT_MOUSE_MOTION: {
+            const float density = PixelDensity(event.motion.windowID);
+            io.AddMousePosEvent(event.motion.x * density, event.motion.y * density);
+            return true;
+        }
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        case SDL_EVENT_MOUSE_BUTTON_UP: {
+            const int button = event.button.button == SDL_BUTTON_LEFT ? 0 :
+                               event.button.button == SDL_BUTTON_RIGHT ? 1 :
+                               event.button.button == SDL_BUTTON_MIDDLE ? 2 : -1;
+            if (button >= 0) io.AddMouseButtonEvent(button, event.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+            return true;
+        }
+        case SDL_EVENT_MOUSE_WHEEL:
+            io.AddMouseWheelEvent(event.wheel.x, event.wheel.y);
+            return true;
+        default:
+            return true;
+        }
+    }
     const bool is_open = menu_open;
     switch (event.type) {
     case SDL_EVENT_KEY_DOWN:
@@ -646,11 +1144,11 @@ bool HandleEvent(const SDL_Event& event) {
 }
 
 bool Visible() {
-    return initialized && (menu_open || text_entry_active || BbSettings::Get().show_fps);
+    return initialized && (menu_open || savedata_open || text_entry_active || BbSettings::Get().show_fps);
 }
 
 bool CapturesInput() {
-    return menu_open || text_entry_active;
+    return menu_open || savedata_open || text_entry_active;
 }
 
 void SetTextEntry(bool active, const std::string& prompt, const std::string& text) {
@@ -658,6 +1156,37 @@ void SetTextEntry(bool active, const std::string& prompt, const std::string& tex
     text_entry_active = active;
     text_entry_prompt = prompt;
     text_entry_text = text;
+}
+
+bool SaveDataDialogOpen(const BbSaveDataDialogRequest& request) {
+    std::scoped_lock lock{imgui_mutex};
+    if (!initialized || savedata_open) return false;
+    savedata_request = request;
+    savedata_request.item_count = std::min<uint32_t>(savedata_request.item_count, BB_SAVEDATA_DIALOG_MAX_ITEMS);
+    if (!savedata_request.item_count) savedata_request.selected_index = 0;
+    else if (savedata_request.selected_index >= savedata_request.item_count) savedata_request.selected_index = 0;
+    savedata_result = {};
+    savedata_result_ready = false;
+    savedata_confirm_yes = !(request.view == 2 && request.disp_type == 1);
+    savedata_left_stick_x_latched = savedata_left_stick_y_latched = false;
+    savedata_open = true;
+    ImGui::GetIO().MouseDrawCursor = true;
+    return true;
+}
+
+bool SaveDataDialogPoll(BbSaveDataDialogResult& result) {
+    std::scoped_lock lock{imgui_mutex};
+    if (!savedata_result_ready) return false;
+    result = savedata_result;
+    return true;
+}
+
+void SaveDataDialogClose() {
+    std::scoped_lock lock{imgui_mutex};
+    savedata_open = false;
+    savedata_result_ready = false;
+    savedata_request = {};
+    if (initialized) ImGui::GetIO().MouseDrawCursor = menu_open;
 }
 
 // Called for every presented frame: the interval for the FPS readout and BB_FPS_LOG.
@@ -713,7 +1242,10 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
     if (menu_open) {
         Menu();
     }
-    if (BbSettings::Get().show_fps && !menu_open) {
+    if (savedata_open) {
+        SaveDataDialogUi();
+    }
+    if (BbSettings::Get().show_fps && !menu_open && !savedata_open) {
         FpsCounter();
     }
     if (text_entry_active) {

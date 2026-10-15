@@ -13,7 +13,34 @@ typedef struct {
     uint32_t sdk_version;       /* from the eboot's procparam */
     uint32_t psf_attributes;    /* param.sfo ATTRIBUTE */
     int32_t width, height;      /* initial window size */
+    const char *game_dir;       /* selected PS4 dump root; save rows use sce_sys/pic0.png */
 } BbGpuConfig;
+#define BB_SAVEDATA_DIALOG_MAX_ITEMS 64
+typedef struct {
+    char dir_name[32];
+    char title[128];
+    char subtitle[128];
+    char detail[256];
+    char date[32];
+    char size[32];
+    uint32_t flags; /* bit 0: new save-data entry */
+} BbSaveDataDialogItem;
+typedef struct {
+    uint32_t view; /* 1: slot list, 2: Yes/No confirmation, 3: message */
+    uint32_t disp_type; /* 1: save, 2: load, 3: delete */
+    uint32_t button_type; /* 0: OK, 1: Yes/No, 2: no buttons, 3: OK/Cancel */
+    uint32_t item_count;
+    uint32_t selected_index;
+    char title[64];
+    char message[512];
+    BbSaveDataDialogItem items[BB_SAVEDATA_DIALOG_MAX_ITEMS];
+} BbSaveDataDialogRequest;
+typedef struct {
+    uint32_t completed;
+    uint32_t accepted;
+    uint32_t selected_index;
+    uint32_t button; /* 1: OK/Yes, 2: No, 0: Cancel */
+} BbSaveDataDialogResult;
 /* Registers kernel event queues (needed with or without graphics). */
 void bbgpu_register_kernel(void);
 /* Co-op: the game folder and param.sfo identity for the network and PSN libraries. */
@@ -30,8 +57,13 @@ void bbgpu_dump_guest_writes(void *ucontext);
  * no window exists; poll returns 0 typing, 1 confirmed, 2 cancelled (UTF-8 text). */
 int bbgpu_text_input_begin(const char *initial_utf8, const char *prompt_utf8);
 int bbgpu_text_input_poll(char *out_utf8, uint64_t size);
+int bbgpu_savedata_dialog_open(const BbSaveDataDialogRequest *request);
+int bbgpu_savedata_dialog_poll(BbSaveDataDialogResult *result);
+void bbgpu_savedata_dialog_close(void);
 /* 1 while the in-game settings menu is open: the game's pad input is held neutral. */
 int bbgpu_overlay_captures_input(void);
+/* Synchronizes renderer caches before an existing Uncharted save is mounted for loading. */
+void unchartedport_savedata_load_handoff(void);
 /* Mouse controls: look=1 captures the cursor while the game window has the focus (relative
  * mode). sample returns the motion (pixels) and wheel steps since the last call and the held
  * buttons (1 left, 2 right, 4 middle, 8 X1, 16 X2); 1 while the cursor is captured. */
