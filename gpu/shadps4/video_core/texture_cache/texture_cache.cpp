@@ -9,6 +9,7 @@
 #include "common/div_ceil.h"
 #include "common/hash.h"
 #include "common/scope_exit.h"
+#include "common/uncharted_title.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
 #include "video_core/buffer_cache/buffer_cache.h"
@@ -485,7 +486,18 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     auto& new_image = slot_images[new_image_id];
 
     RefreshImage(new_image);
-    runtime.CopyImage(&src_image, &new_image);
+    // U1 can expand a clean guest-backed texture after a frontend/movie ownership handoff.
+    // RefreshImage(new_image) has already uploaded the current guest contents; copying the
+    // smaller cached alias over it can restore stale array layers and cause blue/rainbow textures.
+    // Preserve the copy for GPU-authored, render-target, and depth images, where the host image
+    // may still be the authoritative source.
+    const bool skip_clean_guest_texture_copy =
+        Common::Uncharted::IsUncharted1ExecutableSelected() && src_image.usage.texture &&
+        !src_image.usage.render_target && !src_image.usage.depth_target &&
+        False(src_image.flags & (ImageFlagBits::GpuModified | ImageFlagBits::GpuDirty));
+    if (!skip_clean_guest_texture_copy) {
+        runtime.CopyImage(&src_image, &new_image);
+    }
 
     if (src_image.binding.is_bound || src_image.binding.is_target) {
         src_image.binding.needs_rebind = 1u;
