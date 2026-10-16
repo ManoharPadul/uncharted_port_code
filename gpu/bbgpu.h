@@ -62,8 +62,8 @@ int bbgpu_savedata_dialog_poll(BbSaveDataDialogResult *result);
 void bbgpu_savedata_dialog_close(void);
 /* 1 while the in-game settings menu is open: the game's pad input is held neutral. */
 int bbgpu_overlay_captures_input(void);
-/* Synchronizes renderer caches before an existing Uncharted save is mounted for loading. */
-void unchartedport_savedata_load_handoff(void);
+/* Synchronizes renderer state before an existing Uncharted save slot is mounted. */
+void unchartedport_savedata_handoff(void);
 /* Mouse controls: look=1 captures the cursor while the game window has the focus (relative
  * mode). sample returns the motion (pixels) and wheel steps since the last call and the held
  * buttons (1 left, 2 right, 4 middle, 8 X1, 16 X2); 1 while the cursor is captured. */

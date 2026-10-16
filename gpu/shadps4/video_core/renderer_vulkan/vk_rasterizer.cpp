@@ -2149,7 +2149,30 @@ void Rasterizer::OnSubmit() {
         buffer_cache.ProcessFaultBuffer();
     }
     texture_cache.ProcessDownloadImages();
-    texture_cache.RunGarbageCollector();
+    const bool is_uncharted = Common::Uncharted::IsUncharted1ExecutableSelected() ||
+                              Common::Uncharted::IsUncharted2ExecutableSelected() ||
+                              Common::Uncharted::IsUncharted3ExecutableSelected();
+    if (!is_uncharted) {
+        texture_cache.RunGarbageCollector();
+    } else {
+        // Walking both texture-cache LRUs on every submission was a measurable CPU/driver cost
+        // in the continuously streaming Uncharted scenes. Retain the regular aging pass at a
+        // coarse cadence, and sample device/sampler pressure between passes so low-memory systems
+        // still collect before hitting allocation limits.
+        constexpr u32 RegularGcSubmissions = 60;
+        constexpr u32 PressurePollSubmissions = 8;
+        const bool regular_gc = ++gc_submit_count >= RegularGcSubmissions;
+        if (regular_gc) {
+            gc_submit_count = 0;
+        }
+        const bool pressure_poll = ++gc_pressure_poll_count >= PressurePollSubmissions;
+        if (pressure_poll) {
+            gc_pressure_poll_count = 0;
+        }
+        if (regular_gc || (pressure_poll && texture_cache.IsGarbageCollectionNeeded())) {
+            texture_cache.RunGarbageCollector();
+        }
+    }
     runtime.TickFrame();
 }
 
@@ -2946,10 +2969,31 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                                      reinterpret_cast<const void*>(vsharp.base_address),
                                      memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize()));
             }
-            if (vsharp.base_address == 0 || vsharp.GetSize() == 0) {
+            const bool unbound = vsharp.base_address == 0 || vsharp.GetSize() == 0;
+            const u64 mapped_size =
+                unbound ? 0 : memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
+            // U2's treasure-effect shaders can interpret CPU float fields as V# descriptors.
+            // A bogus descriptor may then claim a huge guest range and let a stale GPU write
+            // overwrite unrelated per-frame skinning data (m_numSubMeshInstances assertion).
+            // Keep unbounded raw buffers (num_records ~= UINT_MAX), but null impossible ranges.
+            const bool garbage =
+                !unbound && (mapped_size >= (u64{1} << 30) ||
+                             (mapped_size != vsharp.GetSize() &&
+                              vsharp.num_records < 0xFFFF0000u));
+            if (garbage) {
+                static u32 garbage_reports = 0;
+                if (garbage_reports < 32) {
+                    ++garbage_reports;
+                    LOG_ERROR(Render, "Ignoring a garbage V# for stage {:#x}: {:#x}, {} of {} bytes "
+                                      "mapped, num_records {}, stride {}",
+                              stage.pgm_hash, vsharp.base_address, mapped_size, vsharp.GetSize(),
+                              vsharp.num_records, vsharp.stride);
+                }
+            }
+            if (unbound || garbage) {
                 buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
             } else {
-                const u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
+                const u64 size = mapped_size;
                 if (size != vsharp.GetSize()) {
                     LOG_ERROR(Render, "Clamped size from {} to {} for stage {:#x}",
                               vsharp.GetSize(), size, stage.pgm_hash);
@@ -4059,7 +4103,7 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
     return true;
 }
 
-void Rasterizer::RequestSaveDataLoadHandoff() {
+void Rasterizer::RequestSaveDataHandoff() {
     if (!Common::Uncharted::IsUncharted2ExecutableSelected() &&
         !Common::Uncharted::IsUncharted3ExecutableSelected()) {
         return;
@@ -4072,8 +4116,8 @@ void Rasterizer::RequestSaveDataLoadHandoff() {
         ResetBindings(true);
         const u64 ranges = buffer_cache.PrepareForGuestStateHandoff();
         LOG_INFO(Render_Vulkan,
-                 "Uncharted save-load handoff: completed GPU writes and refreshed {} guest "
-                 "buffer ranges before loading saved state",
+                 "Uncharted save-data handoff: completed GPU writes and refreshed {} guest "
+                 "buffer ranges before mounting an existing slot",
                  ranges);
     };
 

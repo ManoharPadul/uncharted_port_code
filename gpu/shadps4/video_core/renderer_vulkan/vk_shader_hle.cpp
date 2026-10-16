@@ -248,6 +248,27 @@ static constexpr u64 SCALAR_COPY64_SHADER_HASH = 0x6a6422a9;  // 64 dwords per w
 
 static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::ComputeProgram& cs_program,
                                  Rasterizer& rasterizer, u64 group_size) {
+    // U2's 64-lane copy (6a6422a9) can consume character data produced earlier in the queued
+    // GPU command stream. A CPU HLE runs when the command is decoded, before those producers have
+    // completed, which draws characters at stale transforms (floating or invisible). The shader
+    // hash is shared by every dispatch that uses this copy path, so leave every invocation on the
+    // GPU (player or NPC) unless explicitly overridden for an A/B test. This follows the ordering
+    // fix documented in the upstream Uncharted port's v0.1.1 source.
+    if (info.pgm_hash == SCALAR_COPY64_SHADER_HASH) {
+        static const bool allow_cpu_copy = [] {
+            const char* env = std::getenv("BB_SCALAR_COPY64_CPU");
+            return env && env[0] == '1';
+        }();
+        if (!allow_cpu_copy) {
+            static std::atomic_flag reported = ATOMIC_FLAG_INIT;
+            if (std::getenv("BB_COPY_SHADER_LOG") &&
+                !reported.test_and_set(std::memory_order_relaxed)) {
+                std::printf("Copy shader 6a6422a9 left on GPU (ordered character-data dispatches)\n");
+                std::fflush(stdout);
+            }
+            return false;
+        }
+    }
     if (info.buffers.size() != 2 || BbToggle::Disabled(BbToggle::MultiCopyShader)) {
         return false;
     }

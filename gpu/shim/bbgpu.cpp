@@ -381,9 +381,9 @@ u32 ConsumeWithOverlaysScreenshotRequests() { return 0; }
 ScreenshotRequests ConsumeScreenshotRequests() { return {}; }
 } // namespace VideoCore
 
-extern "C" void unchartedport_savedata_load_handoff(void) {
+extern "C" void unchartedport_savedata_handoff(void) {
     if (auto* rasterizer = Core::Memory::Instance()->GetRasterizer()) {
-        rasterizer->RequestSaveDataLoadHandoff();
+        rasterizer->RequestSaveDataHandoff();
     }
 }
 

@@ -297,6 +297,10 @@ public:
     /// Runs the garbage collector.
     void RunGarbageCollector();
 
+    /// Samples device/cache pressure without walking the LRU lists. Call from the renderer's
+    /// throttled pressure-poll path, not once per guest draw or submission.
+    [[nodiscard]] bool IsGarbageCollectionNeeded();
+
     template <typename Func>
     void ForEachImageInRegion(VAddr cpu_addr, size_t size, Func&& func) {
         using FuncReturn = typename std::invoke_result<Func, ImageId, Image&>::type;
@@ -396,6 +400,7 @@ private:
 
     void GarbageCollectImages();
     void GarbageCollectSamplers();
+    void UpdateGcMemoryThresholds();
 
 private:
     const Vulkan::Instance& instance;

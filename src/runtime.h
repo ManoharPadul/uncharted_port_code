@@ -88,6 +88,8 @@ uintptr_t runtime_savedata_resolve(const char *name);
 void runtime_savedata_report(void);
 int runtime_savedata_pick(int32_t user, const char *title, const char (*names)[32], uint32_t count,
                           int which, const char *focus, char out[32], void *param_out);
+int runtime_savedata_get_last_selected(int32_t user, const char *title, char out[32]);
+void runtime_savedata_set_last_selected(int32_t user, const char *title, const char *name);
 int runtime_savedata_describe(int32_t user, const char *title, const char *name,
                               char *slot_title, size_t slot_title_size,
                               char *subtitle, size_t subtitle_size,

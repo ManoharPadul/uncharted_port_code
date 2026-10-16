@@ -179,10 +179,10 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32
     snprintf(point,sizeof(point),"/savedata%d",slot&15);
     memcpy(result->point.data,point,strlen(point)+1);
     result->status=exists ? 0 : 1; /* CREATED */
-    if (exists && (mode & MODE_RDONLY)) {
-        /* Save loads can reuse scene image addresses. Drain renderer work and retire stale image
-         * identities before the game starts reading the selected save into guest memory. */
-        unchartedport_savedata_load_handoff();
+    if (exists) {
+        /* U2/U3 reuse guest and GPU-backed scene state across save loads and writable resume/save
+         * mounts. Synchronize before either kind of existing slot is attached, not just MODE_RDONLY. */
+        unchartedport_savedata_handoff();
     }
     runtime_file_mount(result->point.data,host);
     ++mounts_done;
@@ -290,6 +290,47 @@ int runtime_savedata_pick(int32_t user, const char *title, const char (*names)[3
     memcpy(out,names[best],32);
     if (param_out) memcpy(param_out,&best_param,sizeof(best_param));
     return 1;
+}
+static void last_selected_path(int32_t user, const char *title, char *path, size_t path_size,
+                               char *directory, size_t directory_size) {
+    const char *id=title && *title ? title : title_id;
+    char safe_id[32]={0}; size_t at=0;
+    for (size_t i=0; id[i] && i<16 && at+1<sizeof(safe_id); ++i) {
+        const char c=id[i];
+        if ((c>='A' && c<='Z') || (c>='a' && c<='z') || (c>='0' && c<='9') || c=='_' || c=='-')
+            safe_id[at++]=c;
+    }
+    if (!at) snprintf(safe_id,sizeof(safe_id),"UNKNOWN");
+    snprintf(directory,directory_size,"%s/save-ui",runtime_file_user_dir());
+    snprintf(path,path_size,"%s/%d-%s.lastslot",directory,user,safe_id);
+}
+int runtime_savedata_get_last_selected(int32_t user, const char *title, char out[32]) {
+    if (!out) return 0;
+    char path[900], directory[820], line[64];
+    last_selected_path(user,title,path,sizeof(path),directory,sizeof(directory));
+    FILE *file=fopen(path,"rb");
+    if (!file) return 0;
+    const int read=fgets(line,sizeof(line),file)!=NULL;
+    fclose(file);
+    if (!read) return 0;
+    line[strcspn(line,"\r\n")]=0;
+    if (!valid_name(line,32)) return 0;
+    snprintf(out,32,"%s",line);
+    return 1;
+}
+void runtime_savedata_set_last_selected(int32_t user, const char *title, const char *name) {
+    if (!name || !valid_name(name,32)) return;
+    char path[900], directory[820];
+    last_selected_path(user,title,path,sizeof(path),directory,sizeof(directory));
+    if (make_dirs(directory)) return;
+    FILE *file=fopen(path,"wb");
+    if (!file) return;
+    const size_t length=strnlen(name,32);
+    if (length<32) {
+        (void)fwrite(name,1,length,file);
+        (void)fputc('\n',file);
+    }
+    fclose(file);
 }
 static uint64_t savedata_tree_size(const char *path, unsigned depth) {
     if (depth > 16) return 0;

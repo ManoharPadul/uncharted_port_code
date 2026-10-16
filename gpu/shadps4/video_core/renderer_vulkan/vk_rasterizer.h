@@ -86,8 +86,8 @@ public:
     void CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds);
     u32 ReadDataFromGds(u32 gsd_offset);
     bool InvalidateMemory(VAddr addr, u64 size, bool assume_locks = false);
-    /// Synchronous U2/U3 save-load boundary, called before the save folder is mounted.
-    void RequestSaveDataLoadHandoff();
+    /// Synchronous U2/U3 save-data boundary, called before an existing save slot is mounted.
+    void RequestSaveDataHandoff();
     /// GPU thread, before a write the guest can observe (see Scheduler::WaitHostCopies).
     void WaitHostCopies() {
         DrainDrawPipe();
@@ -476,6 +476,8 @@ private:
     bool fault_process_pending{};
     bool attachment_feedback_loop{};
     bool needs_barrier{};
+    u32 gc_submit_count{};
+    u32 gc_pressure_poll_count{};
     // bbport: two-stage draw pipeline (stage B state; the thread is the last member so it
     // stops first).
     static inline thread_local const AmdGpu::Regs* stage_regs = nullptr;

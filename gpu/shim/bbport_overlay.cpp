@@ -869,8 +869,8 @@ void SaveDataDialogUi() {
     ImVec2 size(viewport->WorkSize.x - 2.0f * margin.x,
                 viewport->WorkSize.y - 2.0f * margin.y);
     if (confirmation) {
-        size = ImVec2(std::min(viewport->WorkSize.x - 2.0f * margin.x, 920.0f * scale),
-                      std::min(viewport->WorkSize.y - 2.0f * margin.y, 390.0f * scale));
+        size = ImVec2(std::min(viewport->WorkSize.x - 2.0f * margin.x, 760.0f * scale),
+                      std::min(viewport->WorkSize.y - 2.0f * margin.y, 350.0f * scale));
         pos = ImVec2(viewport->WorkPos.x + (viewport->WorkSize.x - size.x) * 0.5f,
                      viewport->WorkPos.y + (viewport->WorkSize.y - size.y) * 0.5f);
         ImGui::GetBackgroundDrawList()->AddRectFilled(
@@ -950,16 +950,35 @@ void SaveDataDialogUi() {
             const auto& item = savedata_request.items[savedata_request.selected_index];
             ImGui::BeginChild("##savedata_selected", ImVec2(-1.0f, 76.0f * scale), true,
                               ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-            ImGui::TextUnformatted(item.title[0] ? item.title : "Uncharted Save Data");
-            ImGui::TextDisabled("%s    %s", item.date, item.size);
+            const float content_start = ImGui::GetCursorPosX();
+            const float content_width = ImGui::GetContentRegionAvail().x;
+            const char* title = item.title[0] ? item.title : "Uncharted Save Data";
+            ImGui::SetCursorPosX(content_start +
+                std::max(0.0f, (content_width - ImGui::CalcTextSize(title).x) * 0.5f));
+            ImGui::TextUnformatted(title);
+            char metadata[96];
+            std::snprintf(metadata, sizeof(metadata), "%s    %s", item.date, item.size);
+            ImGui::SetCursorPosX(content_start +
+                std::max(0.0f, (content_width - ImGui::CalcTextSize(metadata).x) * 0.5f));
+            ImGui::TextDisabled("%s", metadata);
             ImGui::EndChild();
         }
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 12.0f * scale);
         ImGui::SetWindowFontScale(1.1f);
-        ImGui::TextWrapped("%s", savedata_request.message[0] ? savedata_request.message : "Continue?");
+        const char* message = savedata_request.message[0] ? savedata_request.message : "Continue?";
+        const float message_start = ImGui::GetCursorPosX();
+        const float message_width = ImGui::CalcTextSize(message, nullptr, false,
+                                                        ImGui::GetContentRegionAvail().x).x;
+        ImGui::SetCursorPosX(message_start +
+            std::max(0.0f, (ImGui::GetContentRegionAvail().x - message_width) * 0.5f));
+        ImGui::TextWrapped("%s", message);
         ImGui::SetWindowFontScale(1.0f);
         if (savedata_request.view == 2 || savedata_request.button_type == 1) {
             ImGui::Spacing();
+            const float buttons_start = ImGui::GetCursorPosX();
+            const float buttons_width = 200.0f * scale + ImGui::GetStyle().ItemSpacing.x;
+            ImGui::SetCursorPosX(buttons_start +
+                std::max(0.0f, (ImGui::GetContentRegionAvail().x - buttons_width) * 0.5f));
             ImGui::PushStyleColor(ImGuiCol_Button, savedata_confirm_yes
                 ? ImVec4(0.10f, 0.30f, 0.52f, 1.0f) : ImVec4(0.12f, 0.12f, 0.14f, 1.0f));
             if (ImGui::Button("Yes", ImVec2(100.0f * scale, 34.0f * scale))) FinishSaveDataDialog(1);

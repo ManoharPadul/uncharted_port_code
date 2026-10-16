@@ -7,12 +7,15 @@
 #include <unordered_map>
 #include <mutex>
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstdlib>
+#include <cstring>
 #include <magic_enum/magic_enum.hpp>
 #include "bbport_copy.h"
 #include "bbport_toggles.h"
 #include "common/alignment.h"
+#include "common/uncharted_title.h"
 #include "core/memory.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer.h"
@@ -355,7 +358,19 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_lock
         }();
         static const bool merge = [] {
             const char* env = std::getenv("BB_GPU_MERGE");
-            return !(env && env[0] == '0');
+            // The upstream Uncharted port found that merging stale GPU bytes back into CPU-
+            // rewritten per-frame skinning tables corrupts U2 mesh instance indices. Keep the
+            // merge available as an explicit A/B override, but default U2 to readback. The
+            // side-queue path above avoids a full renderer wait for completed GPU writes.
+            const bool enabled = env ? env[0] != '0'
+                                     : !Common::Uncharted::IsUncharted2ExecutableSelected();
+            std::printf("BufferCache: GPU/CPU overlap handling = %s (BB_GPU_MERGE=%s)\n",
+                        enabled ? "shadow byte-merge" : "readback (U2 safe default)",
+                        env ? env : (Common::Uncharted::IsUncharted2ExecutableSelected()
+                                         ? "U2 safe default"
+                                         : "default"));
+            std::fflush(stdout);
+            return enabled;
         }();
         const VAddr page = Common::AlignDown(device_addr, TRACKER_BYTES_PER_PAGE);
         const u64 length = Common::AlignUp(device_addr + size, TRACKER_BYTES_PER_PAGE) - page;
@@ -426,6 +441,55 @@ void PrintFaultHistory(VAddr address, u64 size) {
         }
     }
 }
+
+namespace {
+// A guest store of the same value as the shadow is still a guest store. Byte-wise comparison
+// loses that ownership information (for example, a guest clearing a GPU-filled free-list link).
+// Treat an aligned cache line as guest-owned when any byte in it differs from the shadow.
+constexpr u64 ShadowBlockBytes = 64;
+std::atomic<u64> shadow_equal_bytes_claimed{0};
+std::atomic<u32> shadow_claim_reports{0};
+
+template <typename Shadow, typename Fn>
+void ForEachShadowRun(const Shadow& shadow, Fn&& fn) {
+    const auto* guest = reinterpret_cast<const u8*>(shadow.start);
+    const size_t count = shadow.bytes.size();
+    size_t run_begin = 0;
+    bool run_owned = false;
+    u64 equal_claimed = 0;
+    for (size_t i = 0; i < count;) {
+        const size_t end = std::min<size_t>(
+            count, Common::AlignUp(shadow.start + i + 1, ShadowBlockBytes) - shadow.start);
+        const bool owned = std::memcmp(guest + i, shadow.bytes.data() + i, end - i) != 0;
+        if (owned) {
+            for (size_t k = i; k < end; ++k) {
+                equal_claimed += guest[k] == shadow.bytes[k];
+            }
+        }
+        if (i != 0 && owned != run_owned) {
+            fn(run_begin, i, run_owned);
+            run_begin = i;
+        }
+        run_owned = owned;
+        i = end;
+    }
+    if (count != 0) {
+        fn(run_begin, count, run_owned);
+    }
+    if (equal_claimed != 0) {
+        // Evidence that byte-wise ownership would have kept stale GPU bytes over guest stores.
+        shadow_equal_bytes_claimed.fetch_add(equal_claimed, std::memory_order_relaxed);
+        if (shadow_claim_reports.fetch_add(1, std::memory_order_relaxed) < 20) {
+            std::printf("Buffer merge: guest data at 0x%llx (%zu bytes) kept %llu bytes it "
+                        "rewrote unchanged (%llu so far)\n",
+                        static_cast<unsigned long long>(shadow.start), count,
+                        static_cast<unsigned long long>(equal_claimed),
+                        static_cast<unsigned long long>(
+                            shadow_equal_bytes_claimed.load(std::memory_order_relaxed)));
+        }
+    }
+}
+} // namespace
 
 void BufferCache::ShadowGpuData(VAddr page, u64 length) {
     std::scoped_lock lk{shadow_mutex};
@@ -575,9 +639,9 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
         const char* env = std::getenv("BB_DOWNLOAD_CHECK");
         return env && env[0] == '1';
     }();
-    // Shadowed pages (ShadowGpuData) in the range: the bytes the guest changed since stay, and
+    // Shadowed pages (ShadowGpuData) in the range: the blocks the guest changed since stay, and
     // the pages need no shadow afterwards (their GPU data is in guest memory).
-    std::vector<std::pair<VAddr, u8>> guest_bytes;
+    std::vector<std::pair<VAddr, std::vector<u8>>> guest_bytes;
     if (shadow_pages.load(std::memory_order_relaxed)) {
         std::scoped_lock lk{shadow_mutex};
         for (VAddr page = Common::AlignDown(device_addr, TRACKER_BYTES_PER_PAGE);
@@ -588,11 +652,12 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
             }
             for (const auto& shadow : it->second) {
                 const auto* guest = reinterpret_cast<const u8*>(shadow.start);
-                for (size_t i = 0; i < shadow.bytes.size(); ++i) {
-                    if (guest[i] != shadow.bytes[i]) {
-                        guest_bytes.emplace_back(shadow.start + i, guest[i]);
+                ForEachShadowRun(shadow, [&](size_t begin, size_t end, bool guest_owned) {
+                    if (guest_owned) {
+                        guest_bytes.emplace_back(shadow.start + begin,
+                                                 std::vector<u8>(guest + begin, guest + end));
                     }
-                }
+                });
             }
             shadows.erase(it);
             shadow_pages.fetch_sub(1, std::memory_order_relaxed);
@@ -617,8 +682,8 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
         }
         memory->TryWriteBacking(dst_addr, data, copy.size);
     }
-    for (const auto& [address, value] : guest_bytes) {
-        memory->TryWriteBacking(reinterpret_cast<void*>(address), &value, 1);
+    for (const auto& [address, bytes] : guest_bytes) {
+        memory->TryWriteBacking(reinterpret_cast<void*>(address), bytes.data(), bytes.size());
     }
     memory_tracker->UnmarkRegionAsGpuModified(device_addr, size);
 }
@@ -1083,8 +1148,8 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
                 add_upload(addr, size);
                 return;
             }
-            // Shadowed pages (ShadowGpuData): bytes of GPU-written ranges the guest left as they
-            // were keep the GPU's data; the bytes it changed are its data now.
+            // Shadowed pages (ShadowGpuData): blocks the guest left as they were keep the GPU's
+            // data; changed blocks are the guest's data now (ForEachShadowRun).
             std::scoped_lock lk{shadow_mutex};
             const VAddr end = addr + size;
             VAddr cursor = addr;
@@ -1094,27 +1159,17 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
                     continue;
                 }
                 for (const auto& shadow : it->second) {
-                    const auto* guest = reinterpret_cast<const u8*>(shadow.start);
-                    const size_t count = shadow.bytes.size();
-                    for (size_t i = 0; i < count;) {
-                        size_t j = i;
-                        if (guest[i] == shadow.bytes[i]) {
-                            while (j < count && guest[j] == shadow.bytes[j]) {
-                                ++j;
-                            }
-                            const VAddr skip = shadow.start + i;
-                            if (skip > cursor) {
-                                add_upload(cursor, skip - cursor);
-                            }
-                            cursor = shadow.start + j;
-                        } else {
-                            while (j < count && guest[j] != shadow.bytes[j]) {
-                                ++j;
-                            }
+                    ForEachShadowRun(shadow, [&](size_t i, size_t j, bool guest_owned) {
+                        if (guest_owned) {
                             gpu_modified_ranges.Subtract(shadow.start + i, j - i);
+                            return;
                         }
-                        i = j;
-                    }
+                        const VAddr skip = shadow.start + i;
+                        if (skip > cursor) {
+                            add_upload(cursor, skip - cursor);
+                        }
+                        cursor = shadow.start + j;
+                    });
                 }
                 shadows.erase(it);
                 shadow_pages.fetch_sub(1, std::memory_order_relaxed);

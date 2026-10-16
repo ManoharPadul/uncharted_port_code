@@ -315,7 +315,7 @@ enum { UI_SAVE_NODATA=1, UI_SAVE_CONFIRM=2, UI_SAVE_OVERWRITE=3, UI_SAVE_NOSPACE
        UI_SAVE_PROGRESS=5, UI_SAVE_CORRUPT=6, UI_SAVE_FINISHED=7, UI_SAVE_NOSPACE_CONT=8,
        UI_SAVE_TOO_MANY=14 };
 static struct {
-    uint32_t mode, button;
+    uint32_t mode, button, disp_type;
     int waits, pick, cancelled, waiting;
     void *user_data;
     char dir[32];
@@ -368,7 +368,7 @@ static void ui_save_list(const unsigned char *param) {
     BbSaveDataDialogRequest request; memset(&request,0,sizeof(request));
     request.view=1; request.disp_type=type;
     snprintf(request.title,sizeof(request.title),"%s",type==1 ? "Save" : type==2 ? "Load" : "Delete");
-    ui_save.user=user; ui_save.count=0;
+    ui_save.user=user; ui_save.disp_type=type; ui_save.count=0;
     memset(ui_save.title,0,sizeof(ui_save.title));
     if (title) snprintf(ui_save.title,sizeof(ui_save.title),"%.*s",15,title);
     memset(ui_save.names,0,sizeof(ui_save.names)); memset(ui_save.rows,0,sizeof(ui_save.rows));
@@ -399,6 +399,17 @@ static void ui_save_list(const unsigned char *param) {
     if (focus_pos==0 && offer_new) request.selected_index=0;
     else if (found>0) for (uint32_t i=0;i<request.item_count;++i)
         if (!strncmp(request.items[i].dir_name,preferred,32)) { request.selected_index=i; break; }
+    if (type==2) {
+        char last_selected[32];
+        if (runtime_savedata_get_last_selected(user,title,last_selected)) {
+            for (uint32_t i=0;i<request.item_count;++i) {
+                if (!strncmp(request.items[i].dir_name,last_selected,32)) {
+                    request.selected_index=i;
+                    break;
+                }
+            }
+        }
+    }
     if (!ui_save_show(&request)) {
         if (focus_pos==0 && offer_new) ui_save.pick=0;
         else if (found>0) ui_save.pick=runtime_savedata_pick(user,title,
@@ -458,6 +469,8 @@ static ABI int32_t ui_save_status(void) {
                     ui_save.pick=runtime_savedata_pick(ui_save.user,ui_save.title,
                         (const char (*)[32])ui_save.names,ui_save.count,4,ui_save.rows[row],ui_save.dir,ui_save.param);
                     if (ui_save.pick<0) ui_save.cancelled=1;
+                    else if (ui_save.disp_type==2)
+                        runtime_savedata_set_last_selected(ui_save.user,ui_save.title,ui_save.dir);
                 } else { ui_save.pick=-1; ui_save.cancelled=1; }
             } else if (!result.button) ui_save.cancelled=1;
             dialogs[2].status=3;

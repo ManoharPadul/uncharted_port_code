@@ -1012,27 +1012,43 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
     tracker.UpdatePageWatchers<false>(addr, size);
 }
 
+void TextureCache::UpdateGcMemoryThresholds() {
+    if (!instance.CanReportMemoryUsage()) {
+        return;
+    }
+    // On integrated GPUs, usage includes system-memory heaps holding buffers and the startup
+    // budget can be misleading. Compare against the driver's current budget instead.
+    // BB_GC_BUDGET_MB=N: allow the same policy to be exercised on a desktop GPU.
+    static const u64 forced_budget = [] {
+        const char* env = std::getenv("BB_GC_BUDGET_MB");
+        return env ? std::strtoull(env, nullptr, 10) << 20 : 0;
+    }();
+    if (instance.IsIntegrated() || forced_budget) {
+        const u64 budget = forced_budget ? forced_budget : instance.GetDeviceMemoryBudgetNow();
+        if (budget != 0) {
+            trigger_gc_memory = budget / 10 * 7;
+            pressure_gc_memory = budget / 100 * 85;
+            critical_gc_memory = budget / 100 * 95;
+        }
+    }
+}
+
+bool TextureCache::IsGarbageCollectionNeeded() {
+    if (instance.CanReportMemoryUsage()) {
+        total_used_memory = instance.GetDeviceMemoryUsage();
+        UpdateGcMemoryThresholds();
+        if (total_used_memory >= trigger_gc_memory) {
+            return true;
+        }
+    }
+    std::scoped_lock lock{samplers_mutex};
+    return samplers.size() >= trigger_gc_samplers;
+}
+
 void TextureCache::GarbageCollectImages() {
     if (instance.CanReportMemoryUsage()) {
         total_used_memory = instance.GetDeviceMemoryUsage();
-        // bbport: on integrated GPUs (Steam Deck) the usage covers system-memory heaps holding
-        // much more than images (buffers backing guest memory), and the startup budget left
-        // ~1 GB after its 8 GB system reserve: usage stayed above the critical mark, so the
-        // collector evicted images used two or three frames ago on every submission and wrote
-        // GPU-written ones back. Compare with the driver's current budget instead.
-        // BB_GC_BUDGET_MB=N: this rule with a fixed budget on any GPU (tests on a desktop).
-        static const u64 forced_budget = [] {
-            const char* env = std::getenv("BB_GC_BUDGET_MB");
-            return env ? std::strtoull(env, nullptr, 10) << 20 : 0;
-        }();
-        if (instance.IsIntegrated() || forced_budget) {
-            const u64 budget = forced_budget ? forced_budget : instance.GetDeviceMemoryBudgetNow();
-            if (budget != 0) {
-                trigger_gc_memory = budget / 10 * 7;
-                pressure_gc_memory = budget / 100 * 85;
-                critical_gc_memory = budget / 100 * 95;
-            }
-        }
+        UpdateGcMemoryThresholds();
     }
     if (total_used_memory < trigger_gc_memory) {
         return;

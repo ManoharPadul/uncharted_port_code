@@ -329,6 +329,13 @@ void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
 void RunDmaData(Vulkan::Rasterizer& rasterizer, const u8* data) {
     const auto* dma_data = reinterpret_cast<const PM4DmaData*>(data);
     ASSERT(dma_data->command.das == 0);
+    // U2 can write a frame marker through DMA before an earlier deferred EOP timestamp reaches
+    // guest memory. Preserve queue order before any DMA destination in guest memory is written.
+    if (dma_data->dst_sel == DmaDataDst::Memory ||
+        dma_data->dst_sel == DmaDataDst::MemoryUsingL2) {
+        rasterizer.WaitHostCopies();
+        rasterizer.WaitDeferredSignals();
+    }
     if (dma_data->src_sel == DmaDataSrc::Data && dma_data->dst_sel == DmaDataDst::Gds) {
         rasterizer.FillBuffer(dma_data->dst_addr_lo, dma_data->NumBytes(),
                                dma_data->data, true);

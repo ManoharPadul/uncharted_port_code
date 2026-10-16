@@ -325,6 +325,17 @@ static void rw_timeouts(void) {
     assert(rw_unlock(&f.lock)==0);
     fixture_destroy(&f);
 }
+static void savedata_selection(void) {
+    runtime_file_configure(".","out/test-runtime-user");
+    runtime_savedata_set_last_selected(107,"TEST-SAVESEL","SAVEDATA02P");
+    char selected[32]={0};
+    assert(runtime_savedata_get_last_selected(107,"TEST-SAVESEL",selected));
+    assert(strcmp(selected,"SAVEDATA02P")==0);
+    runtime_savedata_set_last_selected(107,"TEST-SAVESEL","SAVEDATA020");
+    memset(selected,0,sizeof(selected));
+    assert(runtime_savedata_get_last_selected(107,"TEST-SAVESEL",selected));
+    assert(strcmp(selected,"SAVEDATA020")==0);
+}
 int main(int argc,char **argv) {
     runtime_start(0); assert(runtime_resolve("bzQExy189ZI#q#q",0)==0);
     runtime_start(1);
@@ -351,7 +362,7 @@ int main(int argc,char **argv) {
     if (argc>1 && !strcmp(argv[1],"--rwlock-concurrency")) { rw_concurrency(); return 0; }
     if (argc>1 && !strcmp(argv[1],"--rwlock-timeouts")) { rw_timeouts(); return 0; }
     libc_support(); posix_mutexes(); wall_time(); exit_handlers(); guards(); mutexes(); direct_memory(); memory_primitives();
-    rw_lifecycle(); rw_concurrency(); rw_timeouts();
+    rw_lifecycle(); rw_concurrency(); rw_timeouts(); savedata_selection();
     puts("PASS: callback lifecycle, guard ABI, mutex errors, shared direct memory, memory primitives, resolver scope");
     return 0;
 }

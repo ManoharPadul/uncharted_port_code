@@ -27,6 +27,25 @@ def fail(message):
     sys.exit(1)
 
 
+def report_gpu_merge_override(env):
+    """Warn when an explicit legacy shadow-merge override disables U2's skinning fix."""
+    if env.get('BB_GPU_MERGE') == '1':
+        print('BB_GPU_MERGE=1 explicitly enables legacy GPU/CPU shadow merging; '
+              'this can corrupt Uncharted 2 skinning data. Remove it to use the safe default.')
+
+
+def renderer_game_profile(executable, title_id):
+    name = str(executable).replace('\\', '/').rsplit('/', 1)[-1].lower()
+    if name == 'big2-ps4_shipping.elf':
+        return 'U2'
+    if name == 'big3-ps4_shipping.elf':
+        return 'U3'
+    if name == 'eboot.bin' and title_id in {
+            'CUSA03280', 'CUSA02320', 'CUSA02343', 'CUSA02344'}:
+        return 'U1/collection eboot'
+    return 'unselected'
+
+
 def wait_for(pid):
     kernel32 = ctypes.windll.kernel32
     SYNCHRONIZE = 0x00100000
@@ -88,6 +107,7 @@ def main():
         args = args[2:]
     os.chdir(PORT)
     env = os.environ
+    report_gpu_merge_override(env)
     # Game titles carry "™": the scripts must not fall back to the Windows code page.
     env['PYTHONUTF8'] = '1'
     env['PYTHONIOENCODING'] = 'utf-8'
@@ -152,6 +172,8 @@ def main():
         title_id = (env.get('UNCHARTED_TITLE_ID') or env.get('BB_TITLE_ID') or
                     profile.get('title_id') or '')
         guest_executable = guest_executable_path(exe)
+        print(f'Uncharted fix profile: {renderer_game_profile(exe, title_id)} '
+              f'(title {title_id or "unknown"}, executable {guest_executable or "unknown"})')
         if title_id:
             env['UNCHARTED_TITLE_ID'] = title_id
             env['BB_TITLE_ID'] = title_id
