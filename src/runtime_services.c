@@ -399,7 +399,7 @@ static void ui_save_list(const unsigned char *param) {
     if (focus_pos==0 && offer_new) request.selected_index=0;
     else if (found>0) for (uint32_t i=0;i<request.item_count;++i)
         if (!strncmp(request.items[i].dir_name,preferred,32)) { request.selected_index=i; break; }
-    if (type==2) {
+    if (type==1 || type==2) {
         char last_selected[32];
         if (runtime_savedata_get_last_selected(user,title,last_selected)) {
             for (uint32_t i=0;i<request.item_count;++i) {
@@ -469,8 +469,11 @@ static ABI int32_t ui_save_status(void) {
                     ui_save.pick=runtime_savedata_pick(ui_save.user,ui_save.title,
                         (const char (*)[32])ui_save.names,ui_save.count,4,ui_save.rows[row],ui_save.dir,ui_save.param);
                     if (ui_save.pick<0) ui_save.cancelled=1;
-                    else if (ui_save.disp_type==2)
+                    else if (ui_save.disp_type==1 || ui_save.disp_type==2) {
                         runtime_savedata_set_last_selected(ui_save.user,ui_save.title,ui_save.dir);
+                        printf("Save UI: remembered selected slot '%s' for user %d, title %s\n",
+                               ui_save.dir,ui_save.user,ui_save.title);
+                    }
                 } else { ui_save.pick=-1; ui_save.cancelled=1; }
             } else if (!result.button) ui_save.cancelled=1;
             dialogs[2].status=3;

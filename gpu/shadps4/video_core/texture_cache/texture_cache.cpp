@@ -1028,20 +1028,19 @@ void TextureCache::UpdateGcMemoryThresholds() {
     if (!instance.CanReportMemoryUsage()) {
         return;
     }
-    // On integrated GPUs, usage includes system-memory heaps holding buffers and the startup
-    // budget can be misleading. Compare against the driver's current budget instead.
-    // BB_GC_BUDGET_MB=N: allow the same policy to be exercised on a desktop GPU.
+    // The budget can shrink after startup on both integrated and discrete GPUs (for example,
+    // when the desktop compositor or another process allocates VRAM). Use the driver's current
+    // budget for every adapter so a small discrete GPU does not keep stale startup thresholds.
+    // BB_GC_BUDGET_MB=N: allow the same policy to be exercised with a fixed budget for testing.
     static const u64 forced_budget = [] {
         const char* env = std::getenv("BB_GC_BUDGET_MB");
         return env ? std::strtoull(env, nullptr, 10) << 20 : 0;
     }();
-    if (instance.IsIntegrated() || forced_budget) {
-        const u64 budget = forced_budget ? forced_budget : instance.GetDeviceMemoryBudgetNow();
-        if (budget != 0) {
-            trigger_gc_memory = budget / 10 * 7;
-            pressure_gc_memory = budget / 100 * 85;
-            critical_gc_memory = budget / 100 * 95;
-        }
+    const u64 budget = forced_budget ? forced_budget : instance.GetDeviceMemoryBudgetNow();
+    if (budget != 0) {
+        trigger_gc_memory = budget / 10 * 7;
+        pressure_gc_memory = budget / 100 * 85;
+        critical_gc_memory = budget / 100 * 95;
     }
 }
 

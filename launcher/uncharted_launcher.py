@@ -207,23 +207,78 @@ def ini_path():
     return path
 
 
-def set_ini(key, value):
-    """uncharted.ini (read by the game; the in-game menu edits it): one key rewritten in place."""
+SHARED_INI_FIELDS = {
+    'anti_aliasing': 'upscaler',
+    'aa_sharpness': 'sharpness',
+    'frame_generation': 'frame_gen',
+    'frame_gen_multiplier': 'frame_gen_multiplier',
+    'show_fps': 'show_fps',
+}
+
+
+def read_ini_values():
+    """Read the settings shared by the launcher and the in-game port menu."""
+    values = {}
+    try:
+        lines = ini_path().read_text(encoding='utf-8-sig').splitlines()
+    except OSError:
+        return values
+    for line in lines:
+        if '=' in line and not line.lstrip().startswith('#'):
+            key, value = line.split('=', 1)
+            values[key.strip()] = value.strip()
+    return values
+
+
+def apply_ini_settings(settings, values=None):
+    """Make the shared INI the source of truth after in-game menu edits."""
+    values = read_ini_values() if values is None else values
+    if 'upscaler' in values and values['upscaler'] in {v for v, _ in ANTI_ALIASING} | {'fsr411'}:
+        settings['anti_aliasing'] = values['upscaler']
+    if 'sharpness' in values:
+        try:
+            parsed = float(values['sharpness'])
+            if 0.0 <= parsed <= 2.0:
+                sharpness = f'{parsed:.2f}'.rstrip('0').rstrip('.')
+                settings['aa_sharpness'] = sharpness
+        except ValueError:
+            pass
+    if 'frame_gen' in values and values['frame_gen'] in {v for v, _ in FRAME_GENERATION}:
+        settings['frame_generation'] = values['frame_gen']
+    if 'frame_gen_multiplier' in values and values['frame_gen_multiplier'] in {v for v, _ in FRAME_GEN_MULTIPLIERS}:
+        settings['frame_gen_multiplier'] = values['frame_gen_multiplier']
+    if 'show_fps' in values:
+        settings['show_fps'] = values['show_fps'] not in {'0', 'false', 'False', 'off'}
+    return values
+
+
+def write_ini_values(updates):
+    """Rewrite selected keys while preserving unrelated and future settings."""
+    if not updates:
+        return
     path = ini_path()
     try:
-        lines = path.read_text(encoding='utf-8').splitlines()
+        lines = path.read_text(encoding='utf-8-sig').splitlines()
     except OSError:
         lines = []
-    out, found = [], False
+    written = set()
+    out = []
     for line in lines:
-        if '=' in line and not line.lstrip().startswith('#') and line.split('=', 1)[0].strip() == key:
-            out.append(f'{key}={value}')
-            found = True
-        else:
-            out.append(line)
-    if not found:
-        out.append(f'{key}={value}')
+        if '=' in line and not line.lstrip().startswith('#'):
+            key = line.split('=', 1)[0].strip()
+            if key in updates:
+                out.append(f'{key}={updates[key]}')
+                written.add(key)
+                continue
+        out.append(line)
+    out.extend(f'{key}={value}' for key, value in updates.items() if key not in written)
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text('\n'.join(out) + '\n', encoding='utf-8')
+
+
+def set_ini(key, value):
+    """uncharted.ini (read by the game; the in-game menu edits it): one key rewritten in place."""
+    write_ini_values({key: value})
 
 
 def game_info(folder):
@@ -291,6 +346,10 @@ def write_input_ini(s):
 
 
 def game_environment(s, start=None):
+    # The in-game settings menu writes the same INI the launcher reads. Don't let a stale
+    # launcher profile override those edits when starting via Play or the command-line mode.
+    s = dict(s)
+    apply_ini_settings(s)
     env = dict(os.environ)
     executable = str(start or s['start'])
     game = game_info(s['game_dir']) or {}
@@ -359,6 +418,8 @@ class Launcher:
         self.tk, self.ttk, self.filedialog, self.messagebox = tk, ttk, filedialog, messagebox
         self.root = root
         self.app = {**APP_DEFAULTS, **load_json(CONFIG_FILE, {})}
+        apply_ini_settings(self.app)
+        self.shared_ini_baseline = {field: self.app.get(field) for field in SHARED_INI_FIELDS}
         self.vars = {}
         self.process = self.job = None
         self.entered, self.last_problem, self.stopping = False, '', False
@@ -987,7 +1048,11 @@ class Launcher:
                  _('Temporal anti-aliasing at the games\' 1920 × 1080, with their own motion vectors: '
                    'smoother edges and less shimmering than the games\' own. DLSS needs a GeForce RTX; '
                    'FSR 4 runs best on a Radeon RX 7000/9000 or a GeForce RTX 40/50.'))
-        self.row(f, _('Anti-aliasing sharpness'), self.choice(f, 'aa_sharpness', AA_SHARPNESS, 34))
+        sharpness_options = list(AA_SHARPNESS)
+        current_sharpness = str(self.app.get('aa_sharpness', '0.2'))
+        if current_sharpness not in {value for value, _label in sharpness_options}:
+            sharpness_options.append((current_sharpness, _('Custom ({})').format(current_sharpness)))
+        self.row(f, _('Anti-aliasing sharpness'), self.choice(f, 'aa_sharpness', sharpness_options, 34))
         self.check(f, 'show_fps', _('Show the FPS counter'))
 
     def build_performance(self):
@@ -1237,12 +1302,27 @@ class Launcher:
             self.app[key] = v.get()
         if getattr(self, 'pad_vars', None):
             self.app['pad_bindings'] = {a: v.get() for a, v in self.pad_vars.items()}
+        ini_values = read_ini_values()
+        ini_updates = {}
+        for field, key in SHARED_INI_FIELDS.items():
+            selected = self.app[field]
+            if selected != self.shared_ini_baseline.get(field):
+                # The user changed this setting in the launcher since the previous Play/save.
+                ini_updates[key] = ('1' if selected else '0') if field == 'show_fps' else str(selected)
+            elif key in ini_values:
+                # The game/overlay may have changed it while this launcher stayed open.
+                apply_ini_settings(self.app, {key: ini_values[key]})
+                selected = self.app[field]
+                if field in self.vars:
+                    self.vars[field].set(selected)
+            else:
+                # Seed a missing key from the current launcher choice so future in-game edits
+                # and subsequent launches have one persistent value to share.
+                ini_updates[key] = ('1' if selected else '0') if field == 'show_fps' else str(selected)
+            self.shared_ini_baseline[field] = selected
+        write_ini_values(ini_updates)
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         CONFIG_FILE.write_text(json.dumps(self.app, indent=2) + '\n', encoding='utf-8')
-        try:
-            set_ini('show_fps', '1' if self.app['show_fps'] else '0')
-        except OSError:
-            pass
 
     def play(self):
         if self.process:

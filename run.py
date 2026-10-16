@@ -28,10 +28,15 @@ def fail(message):
 
 
 def report_gpu_merge_override(env):
-    """Warn when the experimental synchronous readback mode is selected."""
+    """Keep synchronous readback opt-in; clear stale overrides on normal launches."""
+    allow_override = env.pop('BB_ALLOW_GPU_MERGE_OVERRIDE', None) == '1'
     if env.get('BB_GPU_MERGE') == '0':
-        print('BB_GPU_MERGE=0 selects experimental synchronous readback; '
-              'the latest U2 test still asserted and reported lower FPS in this mode.')
+        if allow_override:
+            print('BB_GPU_MERGE=0 selects experimental synchronous readback; '
+                  'the latest U2 test still asserted and reported lower FPS in this mode.')
+        else:
+            env.pop('BB_GPU_MERGE', None)
+            print('Cleared stale BB_GPU_MERGE=0; the default GPU/CPU overlap fix is enabled.')
 
 
 def renderer_game_profile(executable, title_id):

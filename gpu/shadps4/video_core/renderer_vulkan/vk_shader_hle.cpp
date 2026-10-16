@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include "common/uncharted_title.h"
 #include "core/memory.h"
 #include "shader_recompiler/info.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -248,17 +249,15 @@ static constexpr u64 SCALAR_COPY64_SHADER_HASH = 0x6a6422a9;  // 64 dwords per w
 
 static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::ComputeProgram& cs_program,
                                  Rasterizer& rasterizer, u64 group_size) {
-    // U2's 64-lane copy (6a6422a9) can consume character data produced earlier in the queued
-    // GPU command stream. A CPU HLE runs when the command is decoded, before those producers have
-    // completed, which draws characters at stale transforms (floating or invisible). The shader
-    // hash is shared by every dispatch that uses this copy path, so leave every invocation on the
-    // GPU (player or NPC) unless explicitly overridden for an A/B test. This follows the ordering
-    // fix documented in BilalReloaded's Uncharted PC port, v0.1.1:
+    // U2's 64-lane scalar-copy shader (6a6422a9) rendered RGB-corrupted sunlight when left on
+    // the GPU in the current port. The CPU HLE removes that artifact in the isolated A/B build.
+    // Keep an explicit opt-out for testing the original GPU path; this hash is shared by all
+    // dispatches using the 64-lane copy path, including character data.
     // https://github.com/bc160201983/Uncharted-The-Nathan-Drake-Collection-PC-port
     if (info.pgm_hash == SCALAR_COPY64_SHADER_HASH) {
         static const bool allow_cpu_copy = [] {
             const char* env = std::getenv("BB_SCALAR_COPY64_CPU");
-            return env && env[0] == '1';
+            return env ? env[0] != '0' : true;
         }();
         if (!allow_cpu_copy) {
             static std::atomic_flag reported = ATOMIC_FLAG_INIT;
@@ -327,7 +326,14 @@ static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::Compute
         }();
         static const bool sync = [] {
             const char* env = std::getenv("BB_SCALAR_COPY_SYNC");
-            return env && env[0] == '1';
+            if (env) {
+                return env[0] == '1';
+            }
+            // U3's character/cloth constants can be produced by earlier queued GPU work, but
+            // the game's SRT walker consumes the scalar-copy destination from guest memory.
+            // Read back GPU-written sources by default for both the standalone title and the
+            // collection's big3 executable; keep U2's higher-throughput default unchanged.
+            return Common::Uncharted::IsUncharted3ExecutableSelected();
         }();
         const bool src_written = src_gpu && buffer_cache.IsRangeGpuWritten(src.base_address, size);
         static const bool small_sync = [] {

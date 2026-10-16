@@ -450,6 +450,8 @@
 {"KK3Bdg1RWK0#d#e","sceSaveDataDialogUpdateStatus"},
 {"YuH2FA7azqQ#d#e","sceSaveDataDialogTerminate"},
 {"v7AAAMo0Lz4#O#P","sceSaveDataSetupSaveDataMemory"},
+{"wiT9jeC7xPw#O#P","sceSaveDataSyncSaveDataMemory"},
+{"aoZKKNjlq3Y#O#P","sceSaveDataRestoreLoadSaveDataMemory"},
 {"aS66RI0gGgo#m#n","sceAvPlayerInit"},
 {"HD1YKVU26-M#m#n","sceAvPlayerPostInit"},
 {"KMcEa+rHsIo#m#n","sceAvPlayerAddSource"},

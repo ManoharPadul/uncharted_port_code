@@ -1,10 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
 #include <chrono>
 #include <pthread.h>
 #ifndef _WIN32
 #include <sys/resource.h>
+#else
+#include <windows.h>
 #endif
 #include <time.h>
 #include "bbport_copy.h"
@@ -16,6 +19,7 @@
 #include "common/debug.h"
 #include "common/polyfill_thread.h"
 #include "common/thread.h"
+#include "common/uncharted_title.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/kernel/process.h"
@@ -84,6 +88,77 @@ static std::span<const u32> NextPacket(std::span<const u32> span, size_t offset)
     }
 
     return span.subspan(offset);
+}
+
+struct U3Pm4ValidationResult {
+    bool valid{true};
+    size_t offset{};
+    size_t packet_words{};
+    VAddr address{};
+};
+
+static bool IsReadableU3WaitAddress(const VAddr address, const size_t size) {
+    if (address == 0 || size == 0) {
+        return false;
+    }
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION mapping{};
+    if (VirtualQuery(reinterpret_cast<const void*>(address), &mapping, sizeof(mapping)) == 0 ||
+        mapping.State != MEM_COMMIT ||
+        (mapping.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
+        return false;
+    }
+    const VAddr mapping_begin = reinterpret_cast<VAddr>(mapping.BaseAddress);
+    if (address < mapping_begin) {
+        return false;
+    }
+    const u64 offset = address - mapping_begin;
+    return offset <= mapping.RegionSize && size <= mapping.RegionSize - offset;
+#else
+    // The Windows native port can inspect guest and host mappings with VirtualQuery. On other
+    // hosts, be conservative and do not classify a nonzero wait address as stale.
+    return true;
+#endif
+}
+
+static U3Pm4ValidationResult ValidateU3Pm4Stream(const std::span<const u32> commands) {
+    size_t offset = 0;
+    while (offset < commands.size()) {
+        const auto* header = reinterpret_cast<const PM4Header*>(commands.data() + offset);
+        const u32 type = header->type;
+        const size_t remaining = commands.size() - offset;
+        if (type == 2) {
+            ++offset;
+            continue;
+        }
+        if (type != 3) {
+            return {.valid = false, .offset = offset, .packet_words = 1};
+        }
+
+        const size_t packet_words = static_cast<size_t>(header->type3.NumWords()) + 1;
+        if (packet_words > remaining) {
+            return {.valid = false, .offset = offset, .packet_words = packet_words};
+        }
+        if (header->type3.opcode == PM4ItOpcode::WaitRegMem) {
+            if (packet_words < sizeof(PM4CmdWaitRegMem) / sizeof(u32)) {
+                return {.valid = false, .offset = offset, .packet_words = packet_words};
+            }
+            const auto* wait = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
+            if (wait->mem_space == PM4CmdWaitRegMem::MemSpace::Memory) {
+                const VAddr address = wait->Address<VAddr>();
+                if (!IsReadableU3WaitAddress(address, sizeof(u32))) {
+                    return {
+                        .valid = false,
+                        .offset = offset,
+                        .packet_words = packet_words,
+                        .address = address,
+                    };
+                }
+            }
+        }
+        offset += packet_words;
+    }
+    return {};
 }
 
 Liverpool::Liverpool() : guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()} {
@@ -766,6 +841,38 @@ void ScanDcb(std::span<const u32> dcb, int depth) {
 Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb,
                                            u64 seq) {
     FIBER_ENTER(dcb_task_name);
+    if (Common::Uncharted::IsUncharted3ExecutableSelected() &&
+        dcb.size() >= sizeof(PM4CmdWaitRegMem) / sizeof(u32)) {
+        const auto* first = reinterpret_cast<const PM4Header*>(dcb.data());
+        const size_t wait_words = sizeof(PM4CmdWaitRegMem) / sizeof(u32);
+        if (first->type == 3 && first->type3.opcode == PM4ItOpcode::WaitRegMem &&
+            static_cast<size_t>(first->type3.NumWords()) + 1 == wait_words) {
+            const auto* wait = reinterpret_cast<const PM4CmdWaitRegMem*>(dcb.data());
+            const bool stale_movie_wait =
+                wait->mem_space == PM4CmdWaitRegMem::MemSpace::Memory &&
+                wait->engine == PM4CmdWaitRegMem::Engine::Me &&
+                wait->function == PM4CmdWaitRegMem::Function::Equal && wait->ref == 0 &&
+                wait->mask == 0xffffffff && wait->poll_interval == 10;
+            const VAddr wait_address = wait->Address<VAddr>();
+            if (stale_movie_wait && !IsReadableU3WaitAddress(wait_address, sizeof(u32))) {
+                const auto body = dcb.subspan(wait_words);
+                if (!body.empty() && ValidateU3Pm4Stream(body).valid) {
+                    static std::atomic<u64> recovered_waits{};
+                    const u64 recovery =
+                        recovered_waits.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (recovery == 1 || recovery % 4096 == 0) {
+                        LOG_WARNING(
+                            Render,
+                            "Retired stale U3 movie WAIT_REG_MEM prologue and preserved its "
+                            "validated frame body (address={:#x}, body_dwords={}, recoveries={})",
+                            wait_address, body.size(), recovery);
+                    }
+                    dcb = body;
+                }
+            }
+        }
+    }
+
     // Top-level buffers enqueued for the draw preparation workers (nested IBs are not).
     Vulkan::DrawPreparation* draw_prep =
         seq != NoSeq && rasterizer ? &rasterizer->GetDrawPreparation() : nullptr;

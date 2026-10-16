@@ -58,10 +58,12 @@ typedef struct { uint64_t blocks, free_blocks; uint8_t reserved[32]; } SearchInf
 typedef struct { uint32_t hits; int32_t pad; DirName *names; uint32_t names_capacity, set_count;
                  Param *params; SearchInfo *infos; uint8_t reserved[12]; int32_t pad2; } SearchResult;
 typedef struct { const void *buffer; uint64_t buffer_size, data_size; uint8_t reserved[32]; } Icon;
+typedef struct { int32_t user; uint32_t slot, option; uint8_t reserved[28]; } MemorySync;
 _Static_assert(sizeof(Param)==1328,"OrbisSaveDataParam layout");
 _Static_assert(sizeof(Mount1)==80 && sizeof(Mount2)==64,"OrbisSaveDataMount layouts");
 _Static_assert(sizeof(MountResult)==64,"OrbisSaveDataMountResult layout");
 _Static_assert(sizeof(SearchCond)==64 && sizeof(SearchResult)==56,"dir name search layouts");
+_Static_assert(sizeof(MemorySync)==40,"OrbisSaveDataMemorySync layout");
 
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static int initialized;
@@ -322,15 +324,23 @@ void runtime_savedata_set_last_selected(int32_t user, const char *title, const c
     if (!name || !valid_name(name,32)) return;
     char path[900], directory[820];
     last_selected_path(user,title,path,sizeof(path),directory,sizeof(directory));
-    if (make_dirs(directory)) return;
-    FILE *file=fopen(path,"wb");
-    if (!file) return;
-    const size_t length=strnlen(name,32);
-    if (length<32) {
-        (void)fwrite(name,1,length,file);
-        (void)fputc('\n',file);
+    if (make_dirs(directory)) {
+        printf("Save UI: cannot create selection directory '%s'\n",directory);
+        return;
     }
-    fclose(file);
+    FILE *file=fopen(path,"wb");
+    if (!file) {
+        printf("Save UI: cannot persist selected slot '%s' at '%s'\n",name,path);
+        return;
+    }
+    const size_t length=strnlen(name,32);
+    int ok=length<32;
+    if (length<32) {
+        ok=fwrite(name,1,length,file)==length && fputc('\n',file)!=EOF &&
+           fflush(file)==0 && fsync(fileno(file))==0;
+    }
+    if (fclose(file)!=0) ok=0;
+    if (!ok) printf("Save UI: write failed for selected slot '%s' at '%s'\n",name,path);
 }
 static uint64_t savedata_tree_size(const char *path, unsigned depth) {
     if (depth > 16) return 0;
@@ -474,6 +484,22 @@ static int32_t memory_io(void *buffer, uint64_t size, int64_t offset, int write)
 }
 static ABI int32_t memory_get(int32_t user, void *buffer, uint64_t size, int64_t offset) { (void)user; return memory_io(buffer,size,offset,0); }
 static ABI int32_t memory_set(int32_t user, void *buffer, uint64_t size, int64_t offset) { (void)user; return memory_io(buffer,size,offset,1); }
+static ABI int32_t memory_sync(const MemorySync *sync) {
+    if (!initialized) return ERR_NOT_INITIALIZED;
+    if (!sync) return ERR_PARAMETER;
+    pthread_mutex_lock(&lock);
+    if (!memory_size || !memory_path[0]) { pthread_mutex_unlock(&lock); return ERR_MEMORY_NOT_READY; }
+    FILE *f=fopen(memory_path,"r+b");
+    int ok=f && fflush(f)==0 && fsync(fileno(f))==0;
+    if (f && fclose(f)!=0) ok=0;
+    pthread_mutex_unlock(&lock);
+    if (!ok) {
+        printf("Runtime: save data memory sync failed for '%s'\n",memory_path);
+        return ERR_INTERNAL;
+    }
+    return 0;
+}
+static ABI int32_t memory_restore_after_load(void) { return 0; }
 
 static const RuntimeExport exports[]={
     {"sceSaveDataInitialize",save_initialize}, {"sceSaveDataInitialize2",save_initialize},
@@ -482,7 +508,8 @@ static const RuntimeExport exports[]={
     {"sceSaveDataSetParam",save_set_param}, {"sceSaveDataSaveIcon",save_icon}, {"sceSaveDataDelete",save_delete},
     {"sceSaveDataDirNameSearch",save_search},
     {"sceSaveDataSetupSaveDataMemory",memory_setup}, {"sceSaveDataGetSaveDataMemory",memory_get},
-    {"sceSaveDataSetSaveDataMemory",memory_set},
+    {"sceSaveDataSetSaveDataMemory",memory_set}, {"sceSaveDataSyncSaveDataMemory",memory_sync},
+    {"sceSaveDataRestoreLoadSaveDataMemory",memory_restore_after_load},
 };
 uintptr_t runtime_savedata_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
 void runtime_savedata_report(void) { printf("Runtime: save data mounts=%zu, memory writes=%zu\n",mounts_done,memory_writes); }
