@@ -1,6 +1,6 @@
 @echo off
 setlocal
-rem Capture transform/copy/frame timing while keeping the U2 skinning ownership fix enabled.
+rem A/B-only synchronous readback diagnostic; this mode reduced FPS in the latest U2 test.
 set "BB_GPU_MERGE=0"
 set "BB_FRAME_STATS=1"
 set "BB_BONE_CHECK=1"

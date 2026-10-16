@@ -28,10 +28,10 @@ def fail(message):
 
 
 def report_gpu_merge_override(env):
-    """Warn when an explicit legacy shadow-merge override disables U2's skinning fix."""
-    if env.get('BB_GPU_MERGE') == '1':
-        print('BB_GPU_MERGE=1 explicitly enables legacy GPU/CPU shadow merging; '
-              'this can corrupt Uncharted 2 skinning data. Remove it to use the safe default.')
+    """Warn when the experimental synchronous readback mode is selected."""
+    if env.get('BB_GPU_MERGE') == '0':
+        print('BB_GPU_MERGE=0 selects experimental synchronous readback; '
+              'the latest U2 test still asserted and reported lower FPS in this mode.')
 
 
 def renderer_game_profile(executable, title_id):

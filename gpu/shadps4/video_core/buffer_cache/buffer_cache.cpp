@@ -358,19 +358,16 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_lock
         }();
         static const bool merge = [] {
             const char* env = std::getenv("BB_GPU_MERGE");
-            // The upstream Uncharted port found that merging stale GPU bytes back into CPU-
-            // rewritten per-frame skinning tables corrupts U2 mesh instance indices. Keep the
-            // merge available as an explicit A/B override, but default U2 to readback. The
-            // side-queue path above avoids a full renderer wait for completed GPU writes.
+            // U2 readback A/B retained as an explicit override. The latest U2 retest still hit
+            // the mesh sub-index assertion with readback selected, while its synchronous fallback
+            // reduced FPS; do not make that unverified mode the default. The side-queue path above
+            // avoids a full renderer wait for completed GPU writes when the writes are complete.
             // Diagnosis/credit: BilalReloaded's Uncharted PC port, v0.1.1:
             // https://github.com/bc160201983/Uncharted-The-Nathan-Drake-Collection-PC-port
-            const bool enabled = env ? env[0] != '0'
-                                     : !Common::Uncharted::IsUncharted2ExecutableSelected();
+            const bool enabled = env ? env[0] != '0' : true;
             std::printf("BufferCache: GPU/CPU overlap handling = %s (BB_GPU_MERGE=%s)\n",
-                        enabled ? "shadow byte-merge" : "readback (U2 safe default)",
-                        env ? env : (Common::Uncharted::IsUncharted2ExecutableSelected()
-                                         ? "U2 safe default"
-                                         : "default"));
+                        enabled ? "shadow byte-merge" : "readback (A/B override)",
+                        env ? env : "default");
             std::fflush(stdout);
             return enabled;
         }();
