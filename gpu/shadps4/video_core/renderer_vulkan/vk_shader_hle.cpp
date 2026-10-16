@@ -247,6 +247,41 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::Compute
 static constexpr u64 SCALAR_COPY_SHADER_HASH = 0x2d215c3b;    // one dword per workgroup
 static constexpr u64 SCALAR_COPY64_SHADER_HASH = 0x6a6422a9;  // 64 dwords per workgroup (U2)
 
+static bool ScalarCopyInvalidationEnabled() {
+    static const bool enabled = [] {
+        if (const char* env = std::getenv("BB_SCALAR_COPY_INVALIDATE")) {
+            return env[0] == '1';
+        }
+        // U3's scalar-copy HLE writes guest memory behind the normal CPU page-fault path. Keep
+        // both buffer and texture views coherent before that write; other titles retain the
+        // existing path unless explicitly enabled for an A/B test.
+        return Common::Uncharted::IsUncharted3ExecutableSelected();
+    }();
+    return enabled;
+}
+
+static bool WriteScalarCopyToGuest(Rasterizer& rasterizer, VAddr dst, VAddr src, u64 size) {
+    auto* memory = Core::Memory::Instance();
+    if (!memory->IsValidGpuMapping(src, size) || !memory->IsValidGpuMapping(dst, size)) {
+        return false;
+    }
+    if (ScalarCopyInvalidationEnabled()) {
+        // Adapted from zorde23/ucndc_pc's GOW3_HLE_INVALIDATE ordering:
+        // https://github.com/zorde23/ucndc_pc/blob/uc3/gpu/shadps4/video_core/renderer_vulkan/vk_shader_hle.cpp
+        // A guest CPU write normally invalidates the buffer and texture caches before touching
+        // backing memory. HLE bypasses that fault path, so reproduce its ordering here: finish
+        // prior host copies and deferred guest-visible writes, retire/preserve old GPU views,
+        // then write the bytes. Invalidating after TryWriteBacking could restore stale GPU data.
+        rasterizer.WaitHostCopies();
+        rasterizer.WaitDeferredSignals();
+        if (!rasterizer.InvalidateMemory(dst, size, true)) {
+            return false;
+        }
+    }
+    return memory->TryWriteBacking(reinterpret_cast<void*>(dst),
+                                   reinterpret_cast<const void*>(src), size);
+}
+
 static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::ComputeProgram& cs_program,
                                  Rasterizer& rasterizer, u64 group_size) {
     // U2's 64-lane scalar-copy shader (6a6422a9) rendered RGB-corrupted sunlight when left on
@@ -355,8 +390,7 @@ static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::Compute
             }
             if ((!src_written || sync) && memory->IsValidGpuMapping(src.base_address, size) &&
                 memory->IsValidGpuMapping(dst.base_address, size)) {
-                memory->TryWriteBacking(reinterpret_cast<void*>(dst.base_address),
-                                        reinterpret_cast<const void*>(src.base_address), size);
+                WriteScalarCopyToGuest(rasterizer, dst.base_address, src.base_address, size);
             }
         }
         static std::atomic<u32> total{0}, written{0};
@@ -374,14 +408,13 @@ static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::Compute
             return false;
         }
     }
-    if (!memory->IsValidGpuMapping(src.base_address, size) ||
-        !memory->IsValidGpuMapping(dst.base_address, size) ||
-        !memory->TryWriteBacking(reinterpret_cast<void*>(dst.base_address),
-                                 reinterpret_cast<const void*>(src.base_address), size)) {
+    if (!WriteScalarCopyToGuest(rasterizer, dst.base_address, src.base_address, size)) {
         return false;
     }
     // The GPU's copy of the destination is refreshed from guest memory when next used.
-    buffer_cache.InvalidateMemory(dst.base_address, size, true);
+    if (!ScalarCopyInvalidationEnabled()) {
+        buffer_cache.InvalidateMemory(dst.base_address, size, true);
+    }
     return true;
 }
 
