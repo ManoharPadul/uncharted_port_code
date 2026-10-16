@@ -1,0 +1,52 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// U3's original shader reduces 135 float4 row-sum entries with a 256-thread LDS tree. Its final
+// five steps rely on AMD wave-synchronous execution and omit workgroup barriers. That tail can
+// read incomplete partial sums after translation to Vulkan. One 32-lane subgroup performs the
+// same sum without shared memory or cross-subgroup ordering assumptions.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputConstants {
+    uint constants_data[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer RowLuminance {
+    uint row_luminance_bits[];
+};
+
+layout(std430, set = 0, binding = 2) buffer ExposureState {
+    uint exposure_state_bits[];
+};
+
+layout(push_constant) uniform AuxData {
+    layout(offset = 80) uvec4 buffer_offsets0;
+} push_data;
+
+void main() {
+    const uint packed_offsets = push_data.buffer_offsets0.x;
+    const uint constants_offset = bitfieldExtract(packed_offsets, 0, 8) >> 2;
+    const uint input_offset = bitfieldExtract(packed_offsets, 8, 8) >> 2;
+    const uint output_offset = bitfieldExtract(packed_offsets, 16, 8) >> 2;
+    const uint vector_count = constants_data[constants_offset + 30];
+
+    float lane_sum = 0.0;
+    for (uint vector_index = gl_LocalInvocationID.x; vector_index < vector_count;
+         vector_index += gl_WorkGroupSize.x) {
+        const uint base = input_offset + vector_index * 4;
+        lane_sum += uintBitsToFloat(row_luminance_bits[base + 0]);
+        lane_sum += uintBitsToFloat(row_luminance_bits[base + 1]);
+        lane_sum += uintBitsToFloat(row_luminance_bits[base + 2]);
+        lane_sum += uintBitsToFloat(row_luminance_bits[base + 3]);
+    }
+
+    const float total = subgroupAdd(lane_sum);
+    if (subgroupElect()) {
+        const float normalization = uintBitsToFloat(constants_data[constants_offset + 10]);
+        exposure_state_bits[output_offset + 2] = floatBitsToUint(total * normalization);
+    }
+}

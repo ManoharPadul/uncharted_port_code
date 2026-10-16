@@ -621,6 +621,57 @@ static void install_game_callbacks(Segment *segments, uint64_t ns, uint64_t imag
         printf("Callbacks: %s at %#" PRIx64 "\n",c->name,c->offset);
     }
 }
+/* Naughty Dog's idle job workers spin on an RDTSC loop before taking the game's existing event
+ * wait. This signature-checked branch patch is scoped to the collection and split Uncharted
+ * installs. Any unknown executable revision or ambiguous match fails closed. */
+static int patch_unchar_job_worker_spin_backoff(Segment *segments, uint64_t ns,
+                                                const char *serial) {
+    static const unsigned char signature[]={
+        0x48,0x85,0xd2,0x0f,0x8e,0xa0,0xfd,0xff,0xff,0x4d,0x89,0xf0,0x4c,0x39,0xda,
+        0x0f,0x86,0x94,0xfd,0xff,0xff,0x4c,0x89,0x5d,0xa0,0x49,0x8b,0x3f,0x4c,0x8b,
+        0x87,0x00,0x01,0x00,0x00,
+    };
+    static const unsigned char expected_branch[]={0x0f,0x86,0x94,0xfd,0xff,0xff};
+    const char *disable=getenv("SHADPS4_DISABLE_UNCHARTED_JOB_WORKER_SPIN_BACKOFF");
+    if (!serial || (strcmp(serial,"CUSA02320") && strcmp(serial,"CUSA02343") &&
+                    strcmp(serial,"CUSA02344") && strcmp(serial,"CUSA03280") &&
+                    strcmp(serial,"CUSA03281") && strcmp(serial,"CUSA03282"))) return 0;
+    if (disable && *disable && strcmp(disable,"0") && strcmp(disable,"false") &&
+        strcmp(disable,"FALSE") && strcmp(disable,"off") && strcmp(disable,"OFF")) {
+        printf("CPU: Uncharted idle-worker spin backoff disabled by environment\n");
+        return 0;
+    }
+
+    unsigned char *branch=NULL;
+    size_t match_count=0;
+    for (uint64_t s=0;s<ns;++s) {
+        if (!(segments[s].flags&1) || segments[s].size<sizeof(signature)) continue;
+        for (uint64_t offset=0;offset<=segments[s].size-sizeof(signature);++offset) {
+            unsigned char *candidate=image+segments[s].address+offset;
+            if (memcmp(candidate,signature,sizeof(signature))) continue;
+            ++match_count;
+            branch=candidate+15;
+        }
+    }
+    if (match_count!=1) {
+        printf("CPU: Uncharted idle-worker spin backoff rejected (expected one signature, found %zu)\n",
+               match_count);
+        return 0;
+    }
+    if (memcmp(branch,expected_branch,sizeof(expected_branch))) {
+        printf("CPU: Uncharted idle-worker spin backoff rejected (branch bytes changed)\n");
+        return 0;
+    }
+    memset(branch,0x90,sizeof(expected_branch));
+#ifdef _WIN32
+    FlushInstructionCache(GetCurrentProcess(),branch,sizeof(expected_branch));
+#else
+    __builtin___clear_cache((char *)branch,(char *)(branch+sizeof(expected_branch)));
+#endif
+    printf("CPU: Uncharted idle-worker spin backoff active for %s; original wait path retained\n",
+           serial);
+    return 1;
+}
 /* Naughty Dog's FrameBegin (ndlib/render/fg-draw-mgr.cpp) asserts that the frame it recycles,
  * three back, has its GPU end-of-pipe tick (set by the game's EOP interrupt handler). It never
  * waits: on PS4 the GPU always keeps up. Here the GPU side can fall behind (shaders building on a
@@ -705,6 +756,7 @@ int main(int argc, char **argv) {
     int cpu_only = 0, strict_imports = 0, list_missing = 0;
     unsigned timeout_seconds = 10;
     const char *content_profile=NULL, *app0=NULL, *user_dir=NULL, *patch_file=NULL, *guest_argv_file=NULL;
+    char serial[16]="UNKNOWN";
     for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--cpu-only")) cpu_only = 1;
         else if (!strcmp(argv[i], "--strict-imports")) strict_imports = 1;
@@ -740,7 +792,7 @@ int main(int argc, char **argv) {
         snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0);
         if (sfo_value(sfo,"INSTALL_DIR_SAVEDATA",id,sizeof(id),NULL) || sfo_value(sfo,"TITLE_ID",id,sizeof(id),NULL))
             runtime_savedata_configure(id);
-        char serial[16]="", title[128]="", version[16]="";
+        char title[128]="", version[16]="";
         sfo_value(sfo,"TITLE_ID",serial,sizeof(serial),NULL);
         sfo_value(sfo,"TITLE",title,sizeof(title),NULL);
         sfo_value(sfo,"APP_VER",version,sizeof(version),NULL);
@@ -889,7 +941,7 @@ int main(int argc, char **argv) {
     if (fread(image, 1, size, f) != size || fgetc(f) != EOF) fail("incorrect memory image size");
     fclose(f);
     if (!cpu_only) {
-        char title[128]="Bloodborne", serial[16]="UNKNOWN", sfo[4096];
+        char title[128]="Bloodborne", sfo[4096];
         uint32_t attributes=0;
         snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0 ? app0 : ".");
         sfo_value(sfo,"TITLE",title,sizeof(title),NULL);
@@ -935,6 +987,7 @@ int main(int argc, char **argv) {
     {
         uint64_t image_end=0;
         for (uint64_t s=0;s<ns;++s) if (segments[s].address+segments[s].size>image_end) image_end=segments[s].address+segments[s].size;
+        patch_unchar_job_worker_spin_backoff(segments, ns, serial);
         install_game_callbacks(segments, ns, image_end);
         patch_eop_tick_wait(image_end);
     }

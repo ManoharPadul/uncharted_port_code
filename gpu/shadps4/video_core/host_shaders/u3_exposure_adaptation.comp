@@ -1,0 +1,106 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#version 450
+
+// U3's original exposure-adaptation shader averages up to 128 rolling luminance samples with
+// an LDS reduction. Its final five steps assume AMD wave64 lockstep execution and omit workgroup
+// barriers. Once translated to a 32-lane Vulkan subgroup, the second half of that tail can be
+// consumed before it is complete. Keep the game's history and all five exposure modes intact,
+// but perform the small reduction in one invocation so its ordering is explicit.
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputConstants {
+    uint constants_data[];
+};
+
+layout(std430, set = 0, binding = 1) buffer ExposureState {
+    uint exposure_state_bits[];
+};
+
+layout(std430, set = 0, binding = 2) buffer LuminanceHistory {
+    uint history_bits[];
+};
+
+layout(std430, set = 0, binding = 3) buffer GdsBuffer {
+    uint gds_data[];
+};
+
+layout(push_constant) uniform AuxData {
+    layout(offset = 16) uvec4 user_data0;
+    layout(offset = 80) uvec4 buffer_offsets0;
+} push_data;
+
+void main() {
+    const uint packed_offsets = push_data.buffer_offsets0.x;
+    const uint constants_offset = bitfieldExtract(packed_offsets, 0, 8) >> 2;
+    const uint state_offset = bitfieldExtract(packed_offsets, 8, 8) >> 2;
+    const uint history_offset = bitfieldExtract(packed_offsets, 16, 8) >> 2;
+
+    const uint history_count = constants_data[constants_offset + 29];
+    const uint current_luminance_bits = exposure_state_bits[state_offset + 2];
+    const float current_luminance = uintBitsToFloat(current_luminance_bits);
+
+    uint populated_count = 0;
+    if (history_count != 0) {
+        // DataAppend in the guest shader uses GDS counter 257 to select the rolling-history slot.
+        const uint append_index = atomicAdd(gds_data[257], 1u);
+        const uint history_index = append_index % history_count;
+        populated_count = min(history_count, append_index + 1u);
+
+        // SGPR6 is the raw-buffer record bound used by the guest's bounds check.
+        if (push_data.user_data0.x > history_index) {
+            history_bits[history_offset + history_index] = current_luminance_bits;
+        }
+    }
+
+    float scene_average = current_luminance;
+    if (populated_count != 0) {
+        float history_sum = 0.0;
+        for (uint index = 0; index < populated_count; ++index) {
+            history_sum += uintBitsToFloat(history_bits[history_offset + index]);
+        }
+        scene_average = history_sum / float(populated_count);
+    }
+
+    const float scene_log = 6.0 + log2(scene_average);
+    exposure_state_bits[state_offset + 3] = floatBitsToUint(scene_log);
+
+    const uint mode_bits = constants_data[constants_offset + 28];
+    float output_log;
+    if ((mode_bits & 0x80000000u) != 0) {
+        output_log = uintBitsToFloat(constants_data[constants_offset + 5]);
+    } else {
+        const uint mode = mode_bits & 3u;
+        if (mode == 1u) {
+            const float previous_log = uintBitsToFloat(exposure_state_bits[state_offset + 1]);
+            const float base_log = uintBitsToFloat(constants_data[constants_offset + 0]);
+            const float adaptation_rate = uintBitsToFloat(constants_data[constants_offset + 1]);
+            const float minimum_log = uintBitsToFloat(constants_data[constants_offset + 3]);
+            const float maximum_log = uintBitsToFloat(constants_data[constants_offset + 4]);
+            const float target_log = base_log - scene_log;
+            output_log = max(minimum_log,
+                             min(maximum_log,
+                                 fma(adaptation_rate, target_log - previous_log, previous_log)));
+        } else if (mode == 2u) {
+            const float previous_log = uintBitsToFloat(exposure_state_bits[state_offset + 1]);
+            const float lower_log = uintBitsToFloat(constants_data[constants_offset + 3]) - scene_log;
+            const float upper_log = uintBitsToFloat(constants_data[constants_offset + 4]) - scene_log;
+            output_log = 0.0 < lower_log ? lower_log
+                       : 0.0 > upper_log ? upper_log
+                                         : previous_log;
+        } else if (mode == 3u) {
+            const float minimum_luminance = uintBitsToFloat(constants_data[constants_offset + 6]);
+            const float maximum_luminance = uintBitsToFloat(constants_data[constants_offset + 7]);
+            const float clamped_luminance =
+                max(minimum_luminance, min(maximum_luminance, max(0.001, current_luminance)));
+            output_log = log2(clamped_luminance / scene_average);
+        } else {
+            output_log = 0.0;
+        }
+    }
+
+    const float exposure_bias = uintBitsToFloat(constants_data[constants_offset + 2]);
+    exposure_state_bits[state_offset + 0] = floatBitsToUint(exp2(exposure_bias + output_log));
+    exposure_state_bits[state_offset + 1] = floatBitsToUint(output_log);
+}

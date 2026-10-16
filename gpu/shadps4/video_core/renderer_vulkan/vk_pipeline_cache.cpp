@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <ranges>
 #include <string>
@@ -13,6 +14,7 @@
 #include "common/hash.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
+#include "common/uncharted_title.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
@@ -21,6 +23,10 @@
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/cache_storage.h"
+#include "video_core/host_shaders/u3_exposure_adaptation_comp.h"
+#include "video_core/host_shaders/u3_exposure_reduction_comp.h"
+#include "video_core/host_shaders/u3_luminance_average_comp.h"
+#include "video_core/host_shaders/u3_prefix_average_comp.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/motion_history.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
@@ -800,6 +806,33 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
 
     const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
     auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
+    const bool is_u2_or_u3 = Common::Uncharted::IsUncharted2ExecutableSelected() ||
+                             Common::Uncharted::IsUncharted3ExecutableSelected();
+    const bool is_u3 = Common::Uncharted::IsUncharted3ExecutableSelected();
+    const char* replacement_name = nullptr;
+    if (info.sw_stage == Shader::SwStage::Compute) {
+        if (is_u2_or_u3 && info.pgm_hash == 0xaec539f0ULL) {
+            spv.assign(std::begin(U3_EXPOSURE_REDUCTION_COMP),
+                       std::end(U3_EXPOSURE_REDUCTION_COMP));
+            replacement_name = "ordered exposure row reduction";
+        } else if (is_u2_or_u3 && info.pgm_hash == 0x04f81a8fULL) {
+            spv.assign(std::begin(U3_EXPOSURE_ADAPTATION_COMP),
+                       std::end(U3_EXPOSURE_ADAPTATION_COMP));
+            replacement_name = "ordered exposure adaptation";
+        } else if (is_u2_or_u3 && info.pgm_hash == 0x7095d6c2ULL) {
+            spv.assign(std::begin(U3_LUMINANCE_AVERAGE_COMP),
+                       std::end(U3_LUMINANCE_AVERAGE_COMP));
+            replacement_name = "ordered luminance average";
+        } else if (is_u3 && info.pgm_hash == 0xf8fa9165ULL) {
+            spv.assign(std::begin(U3_PREFIX_AVERAGE_COMP),
+                       std::end(U3_PREFIX_AVERAGE_COMP));
+            replacement_name = "uniform prefix average";
+        }
+    }
+    if (replacement_name) {
+        LOG_WARNING(Render_Vulkan, "Replacing Uncharted compute shader {:#018x} with {}",
+                    info.pgm_hash, replacement_name);
+    }
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
 
     vk::ShaderModule module;

@@ -1,0 +1,56 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#version 450
+
+// U3's original shader assigns one 90-lane workgroup to every image column and performs an
+// in-place prefix average through LDS. Its barriers are reached divergently after GCN wave64 is
+// lowered to NVIDIA's 32-lane subgroups, which can hang the driver. Use a power-of-two workgroup
+// and a uniform inclusive scan: all 128 invocations reach every barrier, including the lanes above
+// the image height. This preserves the prefix-average result without divergent synchronization.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(r16f, set = 0, binding = 0) uniform image2D prefix_average_image;
+
+shared float prefix_values[128];
+
+void main() {
+    const ivec2 size = imageSize(prefix_average_image);
+    const int x = int(gl_WorkGroupID.x);
+    if (x >= size.x) {
+        return;
+    }
+
+    const uint lane = gl_LocalInvocationID.x;
+
+    // The observed resource is 256x90. Retain a safe uniform fallback in case the same shader is
+    // used with a taller image in another scene.
+    if (size.y > 128) {
+        if (lane == 0) {
+            float prefix_sum = 0.0;
+            for (int y = 0; y < size.y; ++y) {
+                prefix_sum += imageLoad(prefix_average_image, ivec2(x, y)).x;
+                imageStore(prefix_average_image, ivec2(x, y),
+                           vec4(prefix_sum / float(y + 1), 0.0, 0.0, 0.0));
+            }
+        }
+        return;
+    }
+
+    prefix_values[lane] = lane < uint(size.y)
+                              ? imageLoad(prefix_average_image, ivec2(x, int(lane))).x
+                              : 0.0;
+    barrier();
+
+    for (uint offset = 1; offset < 128; offset <<= 1) {
+        const float addend = lane >= offset ? prefix_values[lane - offset] : 0.0;
+        barrier();
+        prefix_values[lane] += addend;
+        barrier();
+    }
+
+    if (lane < uint(size.y)) {
+        imageStore(prefix_average_image, ivec2(x, int(lane)),
+                   vec4(prefix_values[lane] / float(lane + 1), 0.0, 0.0, 0.0));
+    }
+}

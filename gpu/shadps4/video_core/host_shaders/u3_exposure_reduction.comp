@@ -1,0 +1,58 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// U3's original shader reduces one HDR row with a 256-thread LDS tree. Each lane samples x,
+// x + 256, x + 512, and x + 768, so a one-workgroup dispatch covers the first 1024 pixels. On
+// NVIDIA the LDS shader can leave a workgroup barrier unresolved and trigger a driver TDR. One
+// 32-lane subgroup preserves the original sample domain without shared memory or workgroup
+// barriers.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputConstants {
+    uint constants_data[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer RowLuminance {
+    uint row_luminance_bits[];
+};
+
+layout(set = 0, binding = 2) uniform texture2D hdr_image;
+layout(set = 0, binding = 3) uniform sampler hdr_sampler;
+
+layout(push_constant) uniform AuxData {
+    layout(offset = 80) uvec4 buffer_offsets0;
+} push_data;
+
+void main() {
+    const uint packed_offsets = push_data.buffer_offsets0.x;
+    const uint constants_offset = bitfieldExtract(packed_offsets, 0, 8) >> 2;
+    const uint output_offset = bitfieldExtract(packed_offsets, 8, 8) >> 2;
+    const float inverse_width = uintBitsToFloat(constants_data[constants_offset + 8]);
+    const float inverse_height = uintBitsToFloat(constants_data[constants_offset + 9]);
+
+    if (!(inverse_width > 0.0) || !(inverse_height > 0.0)) {
+        if (subgroupElect()) {
+            row_luminance_bits[output_offset + gl_WorkGroupID.y] = floatBitsToUint(0.0);
+        }
+        return;
+    }
+
+    const uint width = clamp(uint(round(1.0 / inverse_width)), 1u, 4096u);
+    const uint sample_count = min(width, 1024u);
+    const float sample_y = (float(gl_WorkGroupID.y) + 0.5) * inverse_height;
+    float lane_sum = 0.0;
+    for (uint x = gl_LocalInvocationID.x; x < sample_count; x += gl_WorkGroupSize.x) {
+        const vec2 uv = vec2((float(x) + 0.5) * inverse_width, sample_y);
+        const vec3 rgb = textureLod(sampler2D(hdr_image, hdr_sampler), uv, 0.0).rgb;
+        lane_sum += max(dot(rgb, vec3(0.2125, 0.7154, 0.0721)), 1.0e-5);
+    }
+
+    const float row_sum = subgroupAdd(lane_sum);
+    if (subgroupElect()) {
+        row_luminance_bits[output_offset + gl_WorkGroupID.y] = floatBitsToUint(row_sum);
+    }
+}
