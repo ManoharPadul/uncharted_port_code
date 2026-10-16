@@ -253,7 +253,8 @@ static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::Compute
     // completed, which draws characters at stale transforms (floating or invisible). The shader
     // hash is shared by every dispatch that uses this copy path, so leave every invocation on the
     // GPU (player or NPC) unless explicitly overridden for an A/B test. This follows the ordering
-    // fix documented in the upstream Uncharted port's v0.1.1 source.
+    // fix documented in BilalReloaded's Uncharted PC port, v0.1.1:
+    // https://github.com/bc160201983/Uncharted-The-Nathan-Drake-Collection-PC-port
     if (info.pgm_hash == SCALAR_COPY64_SHADER_HASH) {
         static const bool allow_cpu_copy = [] {
             const char* env = std::getenv("BB_SCALAR_COPY64_CPU");

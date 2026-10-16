@@ -362,6 +362,8 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_lock
             // rewritten per-frame skinning tables corrupts U2 mesh instance indices. Keep the
             // merge available as an explicit A/B override, but default U2 to readback. The
             // side-queue path above avoids a full renderer wait for completed GPU writes.
+            // Diagnosis/credit: BilalReloaded's Uncharted PC port, v0.1.1:
+            // https://github.com/bc160201983/Uncharted-The-Nathan-Drake-Collection-PC-port
             const bool enabled = env ? env[0] != '0'
                                      : !Common::Uncharted::IsUncharted2ExecutableSelected();
             std::printf("BufferCache: GPU/CPU overlap handling = %s (BB_GPU_MERGE=%s)\n",
