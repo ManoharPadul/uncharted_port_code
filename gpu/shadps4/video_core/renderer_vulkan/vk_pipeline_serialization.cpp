@@ -14,8 +14,17 @@
 
 namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
-static constexpr u32 ShaderBinaryVersion = 9u; // bbport: addr64 buffer loads (ReadConst windows)
-static constexpr u32 ShaderMetaVersion = 7u; // bbport: ImageResource::needs_native
+static u32 ShaderBinaryVersion() {
+    // Keep isolated U3 material-DMA on/off runs from reusing each other's shader
+    // modules. Other titles retain their warmed EXEC-aware shader entries.
+    if (Common::Uncharted::IsUncharted3ExecutableSelected()) {
+        return Common::Uncharted::EnvironmentValue("UNCHARTED_U3_MATERIAL_DMA",
+                                                   "BB_U3_MATERIAL_DMA") == "0"
+                   ? 2026101803u : 2026101804u;
+    }
+    return 12u;
+}
+static constexpr u32 ShaderMetaVersion = 8u; // regenerate corrected SRT offsets; discard patched walkers
 static constexpr u32 PipelineKeyVersion = 5u; // bbport: Info layout (ImageResource::needs_native)
 } // namespace Serialization
 
@@ -71,7 +80,7 @@ void RegisterShaderMeta(const Shader::Info& info,
     Serialization::Writer meta{ar};
 
     meta.Write(Serialization::ShaderMetaVersion);
-    meta.Write(Serialization::ShaderBinaryVersion);
+    meta.Write(Serialization::ShaderBinaryVersion());
 
     meta.Write(perm_hash);
     meta.Write(perm_idx);
@@ -106,7 +115,7 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
 
     u32 binary_version{};
     meta.Read(binary_version);
-    if (binary_version != Serialization::ShaderBinaryVersion) {
+    if (binary_version != Serialization::ShaderBinaryVersion()) {
         return false;
     }
 
@@ -117,10 +126,6 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
     spec.Deserialize(ar);
     info.Deserialize(ar);
 
-    if (Common::Uncharted::IsUncharted3ExecutableSelected() &&
-        info.hw_stage == Shader::HwStage::Fragment && info.pgm_hash == 0xc6ee45bbULL) {
-        return false;
-    }
     // Motion vertex shaders embed session-local buffer device addresses. They must be
     // recompiled for the current allocation, never loaded from a previous process.
     if (info.hw_stage == Shader::HwStage::Vertex && spec.runtime_info.hw.vs.motion_vectors) {

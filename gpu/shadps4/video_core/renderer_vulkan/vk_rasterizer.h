@@ -88,6 +88,10 @@ public:
     bool InvalidateMemory(VAddr addr, u64 size, bool assume_locks = false);
     /// Synchronous U2/U3 save-data boundary, called before an existing save slot is mounted.
     void RequestSaveDataHandoff();
+    /// Opt-in decoder reset/delete boundary; never runs once per gameplay frame.
+    void RequestMovieEndHandoff(const char* reason);
+    /// Observed lifecycle boundary, not a guessed game-specific death hook.
+    void RequestTransitionCleanup(const char* reason);
     /// GPU thread, before a write the guest can observe (see Scheduler::WaitHostCopies).
     void WaitHostCopies() {
         DrainDrawPipe();
@@ -316,6 +320,7 @@ private:
     void EmitIndexBuffer();
 
     void ResetBindings(bool is_compute);
+    u64 PrepareGuestStateHandoff();
 
     bool IsComputeMetaClear(const Pipeline* pipeline);
     bool IsComputeImageCopy(const Pipeline* pipeline);
@@ -476,8 +481,6 @@ private:
     bool fault_process_pending{};
     bool attachment_feedback_loop{};
     bool needs_barrier{};
-    u32 gc_submit_count{};
-    u32 gc_pressure_poll_count{};
     // bbport: two-stage draw pipeline (stage B state; the thread is the last member so it
     // stops first).
     static inline thread_local const AmdGpu::Regs* stage_regs = nullptr;

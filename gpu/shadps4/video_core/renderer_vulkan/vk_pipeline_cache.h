@@ -60,11 +60,16 @@ struct Program {
         : info{stage, l_stage, params} {}
 
     void AddPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec) {
+        spec.info = &info;
         modules.emplace_back(module, std::move(spec));
     }
 
     void InsertPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec,
                       size_t perm_idx) {
+        // Warm-up deserializes each permutation through a temporary Program. When
+        // the hash already exists, that temporary is destroyed after insertion.
+        // Cache-owned specializations must point to this Program, not the temporary.
+        spec.info = &info;
         modules.resize(std::max(modules.size(), perm_idx + 1)); // <-- beware of realloc
         modules[perm_idx] = {module, std::move(spec)};
     }

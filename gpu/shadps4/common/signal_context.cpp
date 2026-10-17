@@ -15,6 +15,29 @@
 
 namespace Common {
 
+bool RecoverSrtReadFault(void* ctx) {
+#if defined(_WIN32) && defined(ARCH_X86_64)
+    auto& state = *((EXCEPTION_POINTERS*)ctx)->ContextRecord;
+    state.Rip = state.R8;
+    state.Rsp = state.R9;
+#elif defined(__APPLE__) && defined(ARCH_X86_64)
+    auto& state = ((ucontext_t*)ctx)->uc_mcontext->__ss;
+    state.__rip = state.__r8;
+    state.__rsp = state.__r9;
+#elif defined(__FreeBSD__) && defined(ARCH_X86_64)
+    auto& state = ((ucontext_t*)ctx)->uc_mcontext;
+    state.mc_rip = state.mc_r8;
+    state.mc_rsp = state.mc_r9;
+#elif defined(ARCH_X86_64)
+    auto& state = ((ucontext_t*)ctx)->uc_mcontext.gregs;
+    state[REG_RIP] = state[REG_R8];
+    state[REG_RSP] = state[REG_R9];
+#else
+    return false;
+#endif
+    return true;
+}
+
 void* GetRip(void* ctx) {
 #if defined(_WIN32)
     return (void*)((EXCEPTION_POINTERS*)ctx)->ContextRecord->Rip;

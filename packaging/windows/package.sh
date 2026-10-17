@@ -58,8 +58,11 @@ ldd "$dest/bin/uncharted-runtime.exe" "$dest/bin/uncharted-gpu-capabilities.exe"
 # Only what run.py runs to prepare a game (Bloodborne's patch and mod tools stay out).
 cp scripts/prepare.py scripts/link_modules.py scripts/link_libc.py scripts/content_profile.py "$dest/scripts/"
 cp run.py LICENSE "$dest/"
-cp packaging/windows/U2-clipping-diagnostics.cmd "$dest/"
 cp packaging/windows/README-Uncharted.txt "$dest/README.txt"
+cp packaging/windows/Test-Cinematic-Skip.cmd "$dest/"
+cp packaging/windows/Diagnose-Black-Guns.cmd "$dest/"
+cp packaging/windows/Frame-Stats-Diagnostics.cmd "$dest/"
+cp packaging/windows/Test-Material-Copy-FPS.cmd "$dest/"
 mkdir -p "$dest/licenses"
 cp packaging/windows/licenses/*.txt "$dest/licenses/" 2>/dev/null || true
 # FSR 4 (the v07 INT8 model) when its assets are in fsr4_shaders/ (tools/fetch_fsr4_assets.sh).

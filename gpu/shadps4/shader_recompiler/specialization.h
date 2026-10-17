@@ -193,7 +193,13 @@ struct StageSpecialization {
     }
 
     bool operator==(const StageSpecialization& other) const {
-        if (!Valid()) {
+        if (!Valid() || !other.Valid()) {
+            return false;
+        }
+
+        // A branch/layout change must not index the shorter cached resource list.
+        if (buffers.size() != other.buffers.size() || images.size() != other.images.size() ||
+            samplers.size() != other.samplers.size()) {
             return false;
         }
 

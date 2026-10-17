@@ -104,6 +104,11 @@ inline const bool enabled = [] {
     const char* env = std::getenv("BB_FRAME_STATS");
     return env && env[0] == '1';
 }();
+/// Optional material-path costs, reported with the existing five-second stats.
+inline std::atomic<std::uint64_t> material_copy_ns{0}, material_deferred_copies{0},
+    material_ordered_copies{0}, material_fallback_copies{0};
+inline std::atomic<std::uint64_t> bind_buffers_ns{0}, bind_textures_ns{0},
+    mapping_clamp_ns{0}, mapping_clamp_calls{0};
 struct Timer {
     std::atomic<std::uint64_t>& total;
     std::chrono::steady_clock::time_point start =

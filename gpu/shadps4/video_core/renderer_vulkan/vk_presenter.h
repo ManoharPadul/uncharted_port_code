@@ -71,6 +71,12 @@ public:
         return pp_settings;
     }
 
+    // sceVideoOutAdjustColor can run on a guest thread while the presenter is rendering.
+    // Keep the game-selected output gamma separate from the render-thread-owned PP settings.
+    void SetGameGamma(float gamma) {
+        game_gamma.store(gamma, std::memory_order_relaxed);
+    }
+
     HostPasses::FsrPass::Settings& GetFsrSettingsRef() {
         return fsr_settings;
     }
@@ -139,6 +145,7 @@ private:
     HostPasses::FsrPass fsr_pass;
     HostPasses::FsrPass::Settings fsr_settings{};
     HostPasses::PostProcessingPass::Settings pp_settings{};
+    std::atomic<float> game_gamma{1.0f};
     HostPasses::PostProcessingPass pp_pass;
     AmdGpu::Liverpool* liverpool;
     Scheduler draw_scheduler;

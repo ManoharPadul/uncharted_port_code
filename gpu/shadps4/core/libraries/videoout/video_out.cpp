@@ -13,6 +13,8 @@
 #include "core/platform.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 
+#include <cmath>
+
 extern std::unique_ptr<Vulkan::Presenter> presenter;
 
 namespace Libraries::VideoOut {
@@ -383,8 +385,15 @@ s32 PS4_SYSV_ABI sceVideoOutWaitVblank(s32 handle) {
     return ORBIS_OK;
 }
 
+static bool IsValidGamma(float gamma) {
+    return std::isfinite(gamma) && gamma >= 0.1f && gamma <= 2.0f;
+}
+
 s32 PS4_SYSV_ABI sceVideoOutColorSettingsSetGamma(SceVideoOutColorSettings* settings, float gamma) {
-    if (gamma < 0.1f || gamma > 2.0f) {
+    if (settings == nullptr) {
+        return ORBIS_VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    }
+    if (!IsValidGamma(gamma)) {
         return ORBIS_VIDEO_OUT_ERROR_INVALID_VALUE;
     }
     settings->gamma = gamma;
@@ -401,7 +410,17 @@ s32 PS4_SYSV_ABI sceVideoOutAdjustColor(s32 handle, const SceVideoOutColorSettin
         return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
     }
 
-    presenter->GetPPSettingsRef().gamma = settings->gamma;
+    if (!IsValidGamma(settings->gamma)) {
+        LOG_WARNING(Lib_VideoOut, "Ignoring invalid output gamma {}", settings->gamma);
+        return ORBIS_VIDEO_OUT_ERROR_INVALID_VALUE;
+    }
+    if (!presenter) {
+        LOG_ERROR(Lib_VideoOut, "Cannot apply output gamma before presenter initialization");
+        return ORBIS_VIDEO_OUT_ERROR_INVALID_VALUE;
+    }
+
+    LOG_INFO(Lib_VideoOut, "Applying game output gamma {}", settings->gamma);
+    presenter->SetGameGamma(settings->gamma);
     return ORBIS_OK;
 }
 

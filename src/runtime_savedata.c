@@ -182,7 +182,7 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32
     memcpy(result->point.data,point,strlen(point)+1);
     result->status=exists ? 0 : 1; /* CREATED */
     if (exists) {
-        /* U2/U3 reuse guest and GPU-backed scene state across save loads and writable resume/save
+        /* Uncharted titles reuse guest and GPU-backed scene state across save loads and writable resume/save
          * mounts. Synchronize before either kind of existing slot is attached, not just MODE_RDONLY. */
         unchartedport_savedata_handoff();
     }
@@ -293,23 +293,35 @@ int runtime_savedata_pick(int32_t user, const char *title, const char (*names)[3
     if (param_out) memcpy(param_out,&best_param,sizeof(best_param));
     return 1;
 }
-static void last_selected_path(int32_t user, const char *title, char *path, size_t path_size,
+static void last_selected_path(int32_t user, const char *title, const char *game,
+                               char *path, size_t path_size,
                                char *directory, size_t directory_size) {
     const char *id=title && *title ? title : title_id;
-    char safe_id[32]={0}; size_t at=0;
+    char safe_id[48]={0}; size_t at=0;
     for (size_t i=0; id[i] && i<16 && at+1<sizeof(safe_id); ++i) {
         const char c=id[i];
         if ((c>='A' && c<='Z') || (c>='a' && c<='z') || (c>='0' && c<='9') || c=='_' || c=='-')
             safe_id[at++]=c;
     }
-    if (!at) snprintf(safe_id,sizeof(safe_id),"UNKNOWN");
+    if (!at) {
+        snprintf(safe_id,sizeof(safe_id),"UNKNOWN");
+        at=strlen(safe_id);
+    }
     snprintf(directory,directory_size,"%s/save-ui",runtime_file_user_dir());
+    if (game && *game && at+1<sizeof(safe_id)) safe_id[at++]='-';
+    if (game && *game) {
+        size_t game_at=0;
+        while (game[game_at] && game_at<8 && at+1<sizeof(safe_id)) {
+            const char c=game[game_at++];
+            if ((c>='A' && c<='Z') || (c>='a' && c<='z') ||
+                (c>='0' && c<='9') || c=='_' || c=='-') safe_id[at++]=c;
+        }
+        safe_id[at]=0;
+    }
     snprintf(path,path_size,"%s/%d-%s.lastslot",directory,user,safe_id);
 }
-int runtime_savedata_get_last_selected(int32_t user, const char *title, char out[32]) {
-    if (!out) return 0;
-    char path[900], directory[820], line[64];
-    last_selected_path(user,title,path,sizeof(path),directory,sizeof(directory));
+static int read_last_selected_file(const char *path, char out[32]) {
+    char line[64];
     FILE *file=fopen(path,"rb");
     if (!file) return 0;
     const int read=fgets(line,sizeof(line),file)!=NULL;
@@ -320,10 +332,25 @@ int runtime_savedata_get_last_selected(int32_t user, const char *title, char out
     snprintf(out,32,"%s",line);
     return 1;
 }
-void runtime_savedata_set_last_selected(int32_t user, const char *title, const char *name) {
+int runtime_savedata_get_last_selected(int32_t user, const char *title, const char *game,
+                                       char out[32]) {
+    if (!out) return 0;
+    char path[900], directory[820], legacy_path[900];
+    last_selected_path(user,title,game,path,sizeof(path),directory,sizeof(directory));
+    if (read_last_selected_file(path,out)) return 1;
+    /* Read the old title-wide marker as a migration source. The caller verifies that
+     * the slot exists in this game's list before it copies it to the game-scoped key. */
+    if (game && *game) {
+        last_selected_path(user,title,NULL,legacy_path,sizeof(legacy_path),directory,sizeof(directory));
+        return read_last_selected_file(legacy_path,out);
+    }
+    return 0;
+}
+void runtime_savedata_set_last_selected(int32_t user, const char *title, const char *game,
+                                        const char *name) {
     if (!name || !valid_name(name,32)) return;
     char path[900], directory[820];
-    last_selected_path(user,title,path,sizeof(path),directory,sizeof(directory));
+    last_selected_path(user,title,game,path,sizeof(path),directory,sizeof(directory));
     if (make_dirs(directory)) {
         printf("Save UI: cannot create selection directory '%s'\n",directory);
         return;

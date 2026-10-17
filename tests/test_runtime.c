@@ -154,10 +154,24 @@ static void posix_mutexes(void) {
     assert(init(NULL)==22 && init(&a)==0);
     assert(type(&a,99)==22 && type(&a,2)==0);
     assert(mutex_init(&m,&a)==0 && destroy_attr(&a)==0);
-    assert(lock(&m)==0 && trylock(&m)==0 && destroy(&m)==16);
+    const int recursive_lock=lock(&m);
+    const int recursive_trylock=trylock(&m);
+    const int recursive_destroy=destroy(&m);
+    if (recursive_lock!=0 || recursive_trylock!=0 || recursive_destroy!=16) {
+        fprintf(stderr,"POSIX recursive mutex: lock=%d trylock=%d destroy-while-locked=%d (expected 0,0,16)\n",
+                recursive_lock,recursive_trylock,recursive_destroy);
+        exit(15);
+    }
     assert(unlock(&m)==0 && unlock(&m)==0 && destroy(&m)==0);
     m=NULL;
-    assert(lock(&m)==0 && lock(&m)==11 && trylock(&m)==16);
+    const int default_lock=lock(&m);
+    const int default_relock=lock(&m);
+    const int default_trylock=trylock(&m);
+    if (default_lock!=0 || default_relock!=11 || default_trylock!=16) {
+        fprintf(stderr,"POSIX static mutex: lock=%d relock=%d trylock=%d (expected 0,11,16)\n",
+                default_lock,default_relock,default_trylock);
+        exit(16);
+    }
     assert(unlock(&m)==0 && destroy(&m)==0);
     assert(!runtime_resolve("dQHWEsJtoE4#q#q",0));
 }
@@ -327,18 +341,26 @@ static void rw_timeouts(void) {
 }
 static void savedata_selection(void) {
     runtime_file_configure(".","out/test-runtime-user");
-    runtime_savedata_set_last_selected(107,"TEST-SAVESEL","SAVEDATA02P");
+    runtime_savedata_set_last_selected(107,"TEST-SAVESEL","u1","SAVEDATA02P");
     char selected[32]={0};
-    assert(runtime_savedata_get_last_selected(107,"TEST-SAVESEL",selected));
+    assert(runtime_savedata_get_last_selected(107,"TEST-SAVESEL","u1",selected));
     assert(strcmp(selected,"SAVEDATA02P")==0);
-    runtime_savedata_set_last_selected(107,"TEST-SAVESEL","SAVEDATA020");
+    runtime_savedata_set_last_selected(107,"TEST-SAVESEL","u2","SAVEDATA020");
     memset(selected,0,sizeof(selected));
-    assert(runtime_savedata_get_last_selected(107,"TEST-SAVESEL",selected));
+    assert(runtime_savedata_get_last_selected(107,"TEST-SAVESEL","u2",selected));
     assert(strcmp(selected,"SAVEDATA020")==0);
+    memset(selected,0,sizeof(selected));
+    assert(runtime_savedata_get_last_selected(107,"TEST-SAVESEL","u1",selected));
+    assert(strcmp(selected,"SAVEDATA02P")==0);
 }
 int main(int argc,char **argv) {
     runtime_start(0); assert(runtime_resolve("bzQExy189ZI#q#q",0)==0);
     runtime_start(1);
+    if (argc>1 && !strcmp(argv[1],"--savedata-selection")) {
+        savedata_selection();
+        puts("PASS: per-game save selection persistence");
+        return 0;
+    }
     assert(runtime_resolve("wiT9jeC7xPw#O#P",0)); /* sceSaveDataSyncSaveDataMemory */
     assert(runtime_resolve("aoZKKNjlq3Y#O#P",0)); /* sceSaveDataRestoreLoadSaveDataMemory */
     assert(runtime_resolve("bzQExy189ZI#wrong#module",0)==0);

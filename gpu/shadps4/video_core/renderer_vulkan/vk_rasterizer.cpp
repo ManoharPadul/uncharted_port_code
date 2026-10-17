@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <map>
+#include <cstring>
+#include <mutex>
+#include <unordered_set>
 #include "core/libraries/videoout/driver.h"
 #include <xxhash.h>
 #include "video_core/renderer_vulkan/ui_composition.h"
@@ -9,6 +12,7 @@
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "common/debug.h"
 #include "common/uncharted_title.h"
+#include "video_core/amdgpu/resource_validation.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
@@ -680,6 +684,10 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             continue;
         }
         const u64 size = memory->ClampRangeSize(address, vsharp.GetSize());
+        if (AmdGpu::RejectBufferBinding(stage.pgm_hash, address, vsharp.num_records,
+                                        vsharp.stride, size)) {
+            continue;
+        }
         if (desc.is_written) {
             NotePendingGpuWrite(address, size);
             continue;
@@ -1278,7 +1286,7 @@ static bool SkipShader(u64 hash) {
 }
 
 static bool ShouldDisableUnchartedDofMaskPass(const GraphicsPipeline& pipeline,
-                                              const AmdGpu::Liverpool& liverpool) {
+                                              const AmdGpu::Regs& regs) {
     const auto stages = pipeline.GetStages();
     const auto* vertex = stages[u32(Shader::SwStage::Vertex)];
     const auto* fragment = stages[u32(Shader::SwStage::Fragment)];
@@ -1302,9 +1310,10 @@ static bool ShouldDisableUnchartedDofMaskPass(const GraphicsPipeline& pipeline,
     }
 
     const auto& key = pipeline.GetGraphicsKey();
-    const auto& regs = liverpool.regs;
     // Identify the mask by its title-specific shader pair and draw/attachment signature, not
     // by dimensions. FSR and output-resolution presets legitimately change this target size.
+    // The recording worker must use its packet snapshot (Regs()), not Liverpool's live
+    // registers: the scanner can already be processing a completely different draw.
     return vertex->pgm_hash == 0xf585649dULL &&
            regs.primitive_type == AmdGpu::PrimitiveType::QuadList && regs.num_indices == 4 &&
            key.num_color_attachments == 1 && key.mrt_mask == 1 &&
@@ -1318,7 +1327,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         FrameCapture::Poll();
         scheduler.PopPendingOperations();
     }
-    if (ShouldDisableUnchartedDofMaskPass(*pipeline, *liverpool)) {
+    if (ShouldDisableUnchartedDofMaskPass(*pipeline, Regs())) {
         ClearUnchartedDofMask(pipeline);
         return;
     }
@@ -1722,7 +1731,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         FrameCapture::Poll();
         scheduler.PopPendingOperations();
     }
-    if (ShouldDisableUnchartedDofMaskPass(*pipeline, *liverpool)) {
+    if (ShouldDisableUnchartedDofMaskPass(*pipeline, Regs())) {
         ClearUnchartedDofMask(pipeline);
         return;
     }
@@ -2149,30 +2158,8 @@ void Rasterizer::OnSubmit() {
         buffer_cache.ProcessFaultBuffer();
     }
     texture_cache.ProcessDownloadImages();
-    const bool is_uncharted = Common::Uncharted::IsUncharted1ExecutableSelected() ||
-                              Common::Uncharted::IsUncharted2ExecutableSelected() ||
-                              Common::Uncharted::IsUncharted3ExecutableSelected();
-    if (!is_uncharted) {
-        texture_cache.RunGarbageCollector();
-    } else {
-        // Walking both texture-cache LRUs on every submission was a measurable CPU/driver cost
-        // in the continuously streaming Uncharted scenes. Retain the regular aging pass at a
-        // coarse cadence, and sample device/sampler pressure between passes so low-memory systems
-        // still collect before hitting allocation limits.
-        constexpr u32 RegularGcSubmissions = 60;
-        constexpr u32 PressurePollSubmissions = 8;
-        const bool regular_gc = ++gc_submit_count >= RegularGcSubmissions;
-        if (regular_gc) {
-            gc_submit_count = 0;
-        }
-        const bool pressure_poll = ++gc_pressure_poll_count >= PressurePollSubmissions;
-        if (pressure_poll) {
-            gc_pressure_poll_count = 0;
-        }
-        if (regular_gc || (pressure_poll && texture_cache.IsGarbageCollectionNeeded())) {
-            texture_cache.RunGarbageCollector();
-        }
-    }
+    texture_cache.ClearRtRecords();
+    texture_cache.RunGarbageCollector();
     runtime.TickFrame();
 }
 
@@ -2250,7 +2237,9 @@ bool Rasterizer::TexturesBindableOnHelper(const Shader::Info& stage,
         const auto& entry =
             prepared ? CachedImageDescEntry(tsharp, image_desc, prepared->image_hashes[image_index])
                      : CachedImageDescEntry(tsharp, image_desc);
-        if (entry.found_generation != generation) {
+        if (entry.found_generation != generation ||
+            !AmdGpu::PlausibleTextureFootprint(entry.desc.info.guest_size,
+                memory->ClampRangeSize(entry.desc.info.guest_address, entry.desc.info.guest_size))) {
             return false;
         }
         VideoCore::ImageId image_id = entry.found_id;
@@ -2822,6 +2811,7 @@ VAddr WatchedGpuWrite() {
 void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* prepared,
                              Shader::Backend::Bindings& binding,
                              Shader::PushData& push_data, u32& write_index) {
+    BbStats::Timer timer{BbStats::bind_buffers_ns};
     const u64 alignment = instance.StorageMinAlignment();
     // bbport diagnosis: BB_TRACE_BUFFERS=<hash> prints the V# of every buffer binding of that
     // shader and the first bytes of guest memory behind it (first 6 draws).
@@ -2863,6 +2853,12 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
         const auto& desc = stage.buffers[buffer_index];
         const RingBinding* ring = num_ring_stages ? FindRingBinding(stage, buffer_index) : nullptr;
         if (ring) {
+            if (FrameCapture::Active()) {
+                // These are the values actually uploaded for the draw. Reading the guest
+                // address again would hide a stale ring snapshot or an SRT-preparation race.
+                FrameCapture::Buffer(stage.pgm_hash, binding.buffer, ring->address,
+                                     constant_ring->Data(ring->offset), ring->size, true);
+            }
             // Copied by the GPU command thread into the constant ring (read-only).
             static const bool ring_check = std::getenv("BB_RING_CHECK") != nullptr;
             if (ring_check && !desc.IsSpecial() && memory->IsValidGpuMapping(ring->address, 0)) {
@@ -2969,28 +2965,11 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                                      reinterpret_cast<const void*>(vsharp.base_address),
                                      memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize()));
             }
-            const bool unbound = vsharp.base_address == 0 || vsharp.GetSize() == 0;
-            const u64 mapped_size =
-                unbound ? 0 : memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
-            // U2's treasure-effect shaders can interpret CPU float fields as V# descriptors.
-            // A bogus descriptor may then claim a huge guest range and let a stale GPU write
-            // overwrite unrelated per-frame skinning data (m_numSubMeshInstances assertion).
-            // Keep unbounded raw buffers (num_records ~= UINT_MAX), but null impossible ranges.
-            const bool garbage =
-                !unbound && (mapped_size >= (u64{1} << 30) ||
-                             (mapped_size != vsharp.GetSize() &&
-                              vsharp.num_records < 0xFFFF0000u));
-            if (garbage) {
-                static u32 garbage_reports = 0;
-                if (garbage_reports < 32) {
-                    ++garbage_reports;
-                    LOG_ERROR(Render, "Ignoring a garbage V# for stage {:#x}: {:#x}, {} of {} bytes "
-                                      "mapped, num_records {}, stride {}",
-                              stage.pgm_hash, vsharp.base_address, mapped_size, vsharp.GetSize(),
-                              vsharp.num_records, vsharp.stride);
-                }
-            }
-            if (unbound || garbage) {
+            const u64 mapped_size = vsharp.base_address && vsharp.GetSize()
+                ? memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize()) : 0;
+            const bool rejected = AmdGpu::RejectBufferBinding(
+                stage.pgm_hash, vsharp.base_address, vsharp.num_records, vsharp.stride, mapped_size);
+            if (vsharp.base_address == 0 || vsharp.GetSize() == 0 || rejected) {
                 buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
             } else {
                 const u64 size = mapped_size;
@@ -3092,6 +3071,7 @@ Rasterizer::ImageDescCacheEntry& Rasterizer::CachedImageDescEntry(const AmdGpu::
 void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* prepared,
                               Shader::Backend::Bindings& binding, u32& write_index,
                               bool& barrier, bool on_helper) {
+    BbStats::Timer timer{BbStats::bind_textures_ns};
     const u32 first_image_idx = image_infos.size();
     // bbport diagnosis: BB_TRACE_SHADER=<hash> prints the T# of every texture binding of that
     // shader (first 8 draws).
@@ -3244,6 +3224,15 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         auto& desc_entry =
             prepared ? CachedImageDescEntry(tsharp, image_desc, prepared->image_hashes[image_index])
                      : CachedImageDescEntry(tsharp, image_desc);
+        if (!AmdGpu::PlausibleTextureFootprint(desc_entry.desc.info.guest_size,
+                memory->ClampRangeSize(desc_entry.desc.info.guest_address,
+                                        desc_entry.desc.info.guest_size))) {
+            image_bindings.emplace_back(VideoCore::ImageId{}, &image_desc_storage.emplace_back());
+            image_binding_entries.push_back(nullptr);
+            binding_proxy_ok.push_back(false);
+            image_descriptor_array_sizes.push_back(1);
+            continue;
+        }
         // BB_SCENE_DEBUG: proxied scene targets this binding reads at the native size, and why.
         const auto debug_native = [&](const VideoCore::Image& image) {
             if (!scene_debug_frame || proxy_candidate || !image.scene_proxy) return;
@@ -3344,6 +3333,14 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             }
 
             bound_images.emplace_back(image_id);
+
+            if (!on_helper && stage.sw_stage == Shader::SwStage::Compute &&
+                stage.pgm_hash == 0xaec539f0ULL &&
+                (Common::Uncharted::IsUncharted2ExecutableSelected() ||
+                 Common::Uncharted::IsUncharted3ExecutableSelected())) {
+                (void)texture_cache.CopyFromLastRt(desc.info.guest_address, image_id,
+                                                   desc.info.size.width, desc.info.size.height);
+            }
 
             auto& image = texture_cache.GetImage(image_id);
             auto& image_view = texture_cache.FindTexture(
@@ -3497,8 +3494,13 @@ Rasterizer::BeginSignature Rasterizer::MakeBeginSignature(const GraphicsPipeline
 bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedStage* prepared,
                                      u32 first_image_idx, bool& barrier, TextureSet*& slot) {
     const u32 count = static_cast<u32>(stage.images.size());
+    const bool is_exposure_reduction =
+        stage.sw_stage == Shader::SwStage::Compute && stage.pgm_hash == 0xaec539f0ULL &&
+        (Common::Uncharted::IsUncharted2ExecutableSelected() ||
+         Common::Uncharted::IsUncharted3ExecutableSelected());
     if (!prepared || count == 0 || count > TextureSet::MaxImages ||
-        BbToggle::Disabled(BbToggle::TextureSetMemo) || FrameCapture::Active()) {
+        BbToggle::Disabled(BbToggle::TextureSetMemo) || FrameCapture::Active() ||
+        is_exposure_reduction) {
         return false;
     }
     for (const auto& image : stage.images) {
@@ -3598,8 +3600,23 @@ void Rasterizer::ClearUnchartedDofMask(const GraphicsPipeline* pipeline) {
         return;
     }
 
+    // BeginRendering(pipeline) queues the native attachment transitions, just as for a
+    // normal draw. This shortcut bypasses DrawRecord's FlushBarriers: submit them before
+    // the load-op clear, not on a later draw that may sample the mask. Proxy/native target
+    // changes (FSR/DLSS and resolution presets) must observe the same ordered zero mask.
+    // End the old pass first so a repeated clear cannot be merged into an existing pass.
+    scheduler.EndRendering();
+    runtime.FlushBarriers();
     scheduler.BeginRendering(state);
     scheduler.EndRendering();
+    begin_memo.valid = false;
+    static u32 reports = 0; // Recording thread only; no per-frame logging after warm-up.
+    if (reports < 8) {
+        ++reports;
+        LOG_WARNING(Render_Vulkan, "Uncharted DOF mask cleared: {}x{}, PS {:#x}",
+                    state.width, state.height,
+                    pipeline->GetStage(Shader::SwStage::Fragment).pgm_hash);
+    }
     ResetBindings(false);
 }
 
@@ -3624,6 +3641,41 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         begin_memo_hits = begin_memo_misses = texture_set_hits = texture_set_misses = 0;
     }
     BeginSignature signature;
+    const bool track_exposure_targets =
+        Common::Uncharted::IsUncharted2ExecutableSelected() ||
+        Common::Uncharted::IsUncharted3ExecutableSelected();
+    const auto track_color_targets = [&](const RenderState& state) {
+        if (!track_exposure_targets) {
+            return;
+        }
+        for (u32 cb = 0; cb < state.num_color_attachments && cb < cb_descs.size(); ++cb) {
+            const auto& [image_id, desc] = cb_descs[cb];
+            if (!image_id || !state.color_attachments[cb].image_view) {
+                continue;
+            }
+
+            auto& image = texture_cache.GetImage(image_id);
+            const auto& native_view = image.FindView(desc.view_info, false);
+            if (!native_view.image_view ||
+                state.color_attachments[cb].image_view != *native_view.image_view) {
+                // Skip upscaler/scene-proxy attachments: their image contents live in a
+                // different backing, not this guest image's native render target.
+                continue;
+            }
+
+            texture_cache.RecordRtWrite(desc.info.guest_address, image_id);
+            if (desc.info.size.width == 1 && desc.info.size.height == 1 &&
+                desc.info.pixel_format == vk::Format::eR16G16Sfloat) {
+                texture_cache.TrackImageForCpuReadback(image_id);
+                static std::atomic<u32> reports{0};
+                if (reports.fetch_add(1, std::memory_order_relaxed) < 4) {
+                    LOG_INFO(Render_Vulkan,
+                             "Uncharted exposure 1x1 result readback armed for guest CPU access at {:#x}",
+                             desc.info.guest_address);
+                }
+            }
+        }
+    };
     if (memo_on) {
         signature = MakeBeginSignature(pipeline);
         const auto& regs = Regs();
@@ -3642,12 +3694,14 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
             attachment_feedback_loop = false;
             push_data.scene_size = begin_memo.scene_size;
             target_scale = begin_memo.target_scale;
+            track_color_targets(begin_memo.state);
             return begin_memo.state;
         }
         ++begin_memo_misses;
     }
     begin_memo.valid = false;
     RenderState state = BeginRenderingFull(pipeline);
+    track_color_targets(state);
     if (memo_on && !attachment_feedback_loop) {
         // (is_clear of the depth attachment shares its bytes with has_depth.)
         bool clears = state.depth_stencil_attachment.depth_clear ||
@@ -4103,22 +4157,102 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
     return true;
 }
 
+u64 Rasterizer::PrepareGuestStateHandoff() {
+    DrainDrawPipe();
+    scheduler.Finish();
+    ResetBindings(false);
+    ResetBindings(true);
+    begin_memo.valid = false;
+    for (auto& [id, desc] : cb_descs) {
+        id = {};
+    }
+    db_desc.first = {};
+    // shadPS4 retires CPU-authoritative buffer identities here too. Sparse arenas
+    // cannot be destroyed wholesale: instead mark only their CPU-owned pages for
+    // a fresh upload, preserving GPU writes and unresolved shadows in place.
+    if ((Common::Uncharted::IsUncharted2ExecutableSelected() ||
+         Common::Uncharted::IsUncharted3ExecutableSelected()) &&
+        Common::Uncharted::EnvironmentValue("UNCHARTED_HANDOFF_CPU_REFRESH",
+                                           "BB_HANDOFF_CPU_REFRESH") != "0") {
+        const u64 bytes = buffer_cache.RefreshCpuOwnedForHandoff();
+        LOG_WARNING(Render_Vulkan,
+                    "Uncharted handoff: {} MiB CPU-owned buffer bytes marked for fresh upload; "
+                    "GPU and shadow pages preserved, no readback", bytes >> 20);
+    }
+    // Keep authoritative GPU buffer ranges and CPU-write shadows intact. The next
+    // binding uploads tracked CPU writes normally. Do not publish an old scene's
+    // broad readbacks into addresses already reused by the save loader.
+    const u64 images = texture_cache.PrepareForGuestStateHandoff();
+    const auto cleanup = Common::Uncharted::EnvironmentValue(
+        "UNCHARTED_TRANSITION_CLEANUP", "BB_TRANSITION_CLEANUP");
+    if (cleanup != "0") {
+        // Retiring images queues destruction on the *new* tick after the first Finish.
+        // Complete that tick too so allocations are released before gameplay resumes.
+        if (images != 0) {
+            scheduler.Finish();
+        }
+        scheduler.PopPendingOperations();
+        const auto released = runtime.GetStagingPool().TrimForTransition();
+        LOG_WARNING(Render_Vulkan,
+                    "Uncharted transition cleanup: {} CPU-backed images retired; "
+                    "{} idle staging buffers ({} MiB) released; live GPU data and shaders kept",
+                    images, released.buffers, released.bytes >> 20);
+    }
+    return images;
+}
+
+void Rasterizer::RequestTransitionCleanup(const char* reason) {
+    if ((!Common::Uncharted::IsUncharted1ExecutableSelected() &&
+         !Common::Uncharted::IsUncharted2ExecutableSelected() &&
+         !Common::Uncharted::IsUncharted3ExecutableSelected()) ||
+        Common::Uncharted::EnvironmentValue("UNCHARTED_TRANSITION_CLEANUP",
+                                           "BB_TRANSITION_CLEANUP") == "0") {
+        return;
+    }
+    const auto cleanup = [this, reason] {
+        LOG_WARNING(Render_Vulkan, "Uncharted transition cleanup boundary: {}", reason);
+        PrepareGuestStateHandoff();
+    };
+    if (AmdGpu::Liverpool::OnProcessorThread()) {
+        cleanup();
+    } else {
+        liverpool->SendCommand<true>(cleanup);
+    }
+}
+
+void Rasterizer::RequestMovieEndHandoff(const char* reason) {
+    if (!Common::Uncharted::IsUncharted1ExecutableSelected() &&
+        !Common::Uncharted::IsUncharted2ExecutableSelected() &&
+        !Common::Uncharted::IsUncharted3ExecutableSelected()) {
+        return;
+    }
+    const auto handoff = [this, reason] {
+        const u64 images = PrepareGuestStateHandoff();
+        LOG_WARNING(Render_Vulkan,
+                    "Uncharted movie-end handoff ({}): retired {} CPU-backed images; "
+                    "GPU ownership preserved, no broad readback", reason, images);
+    };
+    if (AmdGpu::Liverpool::OnProcessorThread()) {
+        handoff();
+    } else {
+        // Drain queued guest submissions before synchronizing their cached results.
+        liverpool->WaitGpuIdle();
+        liverpool->SendCommand<true>(handoff);
+    }
+}
+
 void Rasterizer::RequestSaveDataHandoff() {
-    if (!Common::Uncharted::IsUncharted2ExecutableSelected() &&
+    if (!Common::Uncharted::IsUncharted1ExecutableSelected() &&
+        !Common::Uncharted::IsUncharted2ExecutableSelected() &&
         !Common::Uncharted::IsUncharted3ExecutableSelected()) {
         return;
     }
 
     const auto handoff = [this] {
-        DrainDrawPipe();
-        scheduler.Finish();
-        ResetBindings(false);
-        ResetBindings(true);
-        const u64 ranges = buffer_cache.PrepareForGuestStateHandoff();
-        LOG_INFO(Render_Vulkan,
-                 "Uncharted save-data handoff: completed GPU writes and refreshed {} guest "
-                 "buffer ranges before mounting an existing slot",
-                 ranges);
+        const u64 images = PrepareGuestStateHandoff();
+        LOG_WARNING(Render_Vulkan,
+                    "Uncharted save-data handoff: retired {} CPU-backed images; "
+                    "GPU ownership preserved, no broad readback", images);
     };
 
     // SaveWorker calls this before mounting an existing save. Marshal the ownership boundary to
@@ -4146,6 +4280,7 @@ bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
         return false;
     }
     buffer_cache.ReadMemory(addr, size, false, assume_locks);
+    texture_cache.ReadMemory(addr, size, assume_locks);
     return true;
 }
 
@@ -4249,23 +4384,20 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     // per level load). The caches are changed on the command processor thread, between draws:
     // a texture freed while that thread was preparing a draw with it reached the GPU destroyed
     // (device lost reading an invalid address).
-    const bool uncharted_u23 = Common::Uncharted::IsUncharted2ExecutableSelected() ||
+    const bool uncharted_series = Common::Uncharted::IsUncharted1ExecutableSelected() ||
+                               Common::Uncharted::IsUncharted2ExecutableSelected() ||
                                Common::Uncharted::IsUncharted3ExecutableSelected();
     const bool movie_to_gameplay_handoff =
-        uncharted_u23 && addr == 0x1300000000ULL && size == 0x4b00000ULL;
+        uncharted_series && addr == 0x1300000000ULL && size == 0x4b00000ULL;
     const auto unmap = [this, addr, size, movie_to_gameplay_handoff] {
         DrainDrawPipe();
         if (movie_to_gameplay_handoff) {
             // The decoder releases this arena after its final movie submission. Complete that
             // work before replacing guest-buffer state; no per-frame wait is introduced.
-            scheduler.Finish();
-            ResetBindings(false);
-            ResetBindings(true);
-            const u64 ranges = buffer_cache.PrepareForGuestStateHandoff();
-            LOG_INFO(Render_Vulkan,
-                     "Uncharted movie-to-gameplay handoff: completed GPU writes and refreshed {} "
-                     "guest buffer ranges before gameplay",
-                     ranges);
+            const u64 images = PrepareGuestStateHandoff();
+            LOG_WARNING(Render_Vulkan,
+                        "Uncharted movie-to-gameplay handoff: retired {} CPU-backed images; "
+                        "GPU ownership preserved, no broad readback", images);
         }
         buffer_cache.InvalidateMemory(addr, size, true);
         texture_cache.UnmapMemory(addr, size);

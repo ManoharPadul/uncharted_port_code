@@ -14,6 +14,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
+#include "video_core/renderer_vulkan/transition_cleanup_policy.h"
 
 namespace Vulkan {
 
@@ -168,6 +169,40 @@ void StagingBufferPool::TickFrame() {
         TrimLarge(cache);
     }
     PublishStats();
+}
+
+StagingBufferPool::TrimResult StagingBufferPool::TrimForTransition() {
+    TrimResult result;
+    for (size_t type = 0; type < NUM_TYPES; ++type) {
+        auto& ring = rings[type];
+        // Preserve prewarmed uploads to limit allocation stutter when gameplay resumes.
+        const u64 warm = type == u32(MemoryType::HostUncached) ? PREWARM_BLOCKS : 1;
+        const u64 retained = std::min(keep_blocks, warm);
+        for (size_t i = ring.blocks.size(); i-- > 0;) {
+            const auto& block = ring.blocks[i];
+            if (ring.blocks.size() <= retained ||
+                !TransitionCleanup::CanRelease(false, scheduler.IsFree(block.buffer->LastTick()),
+                                                block.last_used_frame, frame)) {
+                continue;
+            }
+            result.bytes += block.buffer->SizeBytes();
+            ++result.buffers;
+            ring.blocks.erase(ring.blocks.begin() + i);
+        }
+        // Allocation search can restart anywhere; no surviving buffer's identity changes.
+        ring.current = 0;
+        std::erase_if(large_caches[type], [this, &result](const LargeBuffer& entry) {
+            if (!TransitionCleanup::CanRelease(entry.held, scheduler.IsFree(entry.tick),
+                                                entry.last_used_frame, frame)) {
+                return false;
+            }
+            result.bytes += entry.buffer->SizeBytes();
+            ++result.buffers;
+            return true;
+        });
+    }
+    PublishStats();
+    return result;
 }
 
 void StagingBufferPool::TrimRing(Ring& ring) {

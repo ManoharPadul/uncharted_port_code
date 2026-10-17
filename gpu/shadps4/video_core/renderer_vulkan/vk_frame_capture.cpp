@@ -7,6 +7,9 @@
 #include <filesystem>
 #include <format>
 #include <mutex>
+#include <array>
+#include <bit>
+#include "core/memory.h"
 
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/texture_cache/image_info.h"
@@ -39,10 +42,26 @@ std::vector<Entry> entries;
 std::vector<std::pair<Target, bool>> pending_sampled;
 std::vector<std::string> pending_buffers;
 
+bool DetailedBindings() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("BB_CAPTURE_ALL_BUFFERS");
+        return value && value[0] == '1';
+    }();
+    return enabled;
+}
+u32 detailed_records = 0;
+constexpr u32 MaxDetailedRecords = 16384;
+
 void AddBuffers(Entry& entry) {
     // Constants of full-screen passes (post-processing: camera matrices) and of the first draw
     // of each geometry pass.
-    if (entry.draws <= 4) {
+    if (DetailedBindings()) {
+        for (auto& b : pending_buffers) {
+            if (detailed_records++ < MaxDetailedRecords) {
+                entry.buffers.push_back(std::move(b));
+            }
+        }
+    } else if (entry.draws <= 4) {
         for (auto& b : pending_buffers) {
             entry.buffers.push_back(std::move(b));
         }
@@ -197,6 +216,7 @@ void FrameCapture::BeginPass(const VideoCore::ImageInfo* const* colors, u32 num_
         const u64 now = flips.load(std::memory_order_acquire);
         if (state.load(std::memory_order_relaxed) == Armed) {
             entries.clear();
+            detailed_records = 0;
             pending_sampled.clear();
             pending_buffers.clear();
             pass_open = false;
@@ -248,6 +268,14 @@ void FrameCapture::Draw(u64 vs_hash, u64 ps_hash, u32 num_indices, u32 num_insta
     }
     auto& e = entries.back();
     ++e.draws;
+    if (DetailedBindings() && detailed_records < MaxDetailedRecords) {
+        std::string draw = std::format("  DRAW {} vs {:016x} ps {:016x} indices {} instances {}",
+                                       e.draws, vs_hash, ps_hash, num_indices, num_instances);
+        for (const auto& [target, storage] : pending_sampled) {
+            draw += std::format("\n    {} {}", storage ? "storage" : "texture", Describe(target));
+        }
+        pending_buffers.insert(pending_buffers.begin(), std::move(draw));
+    }
     e.indices += u64(num_indices) * std::max(num_instances, 1u);
     AddShader(e, vs_hash);
     AddShader(e, ps_hash);
@@ -273,16 +301,42 @@ void FrameCapture::Dispatch(u64 cs_hash, u32 x, u32 y, u32 z) {
     pass_open = false;
 }
 
-void FrameCapture::Buffer(u64 stage_hash, u32 slot, VAddr address, const void* data, u64 size) {
-    const u64 bytes = std::min<u64>(size, 1024) & ~u64(3);
+void FrameCapture::Buffer(u64 stage_hash, u32 slot, VAddr address, const void* data, u64 size,
+                           bool bound_copy) {
+    if (DetailedBindings() && detailed_records >= MaxDetailedRecords) {
+        return;
+    }
+    // The candidate weapon programs flatten nested material/lighting tables
+    // beyond the first 256 bytes. Capture their bounded full blocks, not just
+    // the root pointers. Keep other programs at the existing compact limit.
+    const bool weapon_candidate = stage_hash == 0xe23c9e31 || stage_hash == 0x3031e8c2 ||
+                                  stage_hash == 0xb20635d6 || stage_hash == 0xd701fef2;
+    const u64 limit = DetailedBindings() ? (weapon_candidate ? 4096 : 256) : 1024;
+    const u64 bytes = std::min<u64>(size, limit) & ~u64(3);
     std::string out = std::format("  buffer stage {:016x} slot {} at {:#x} size {}:", stage_hash,
                                   slot, address, size);
+    std::array<float, 1024> snapshot{};
     const auto* words = static_cast<const float*>(data);
+    if (bound_copy) {
+        out += " [bound constant-ring snapshot; source address above]";
+    } else if (DetailedBindings() && address) {
+        // Diagnostics must not resolve a GPU read fault and accidentally fix/hide the bug.
+        if (!Core::Memory::Instance()->TryReadBacking(address, snapshot.data(), bytes)) {
+            pending_buffers.push_back(out + " [backing read unavailable]");
+            return;
+        }
+        words = snapshot.data();
+        out += " [CPU backing only; no GPU readback]";
+    }
     for (u64 i = 0; i < bytes / 4; ++i) {
         if (i % 8 == 0) {
             out += std::format("\n    [{:3}]", i);
         }
-        out += std::format(" {:12.6g}", words[i]);
+        if (DetailedBindings()) {
+            out += std::format(" {:12.6g}[{:08x}]", words[i], std::bit_cast<u32>(words[i]));
+        } else {
+            out += std::format(" {:12.6g}", words[i]);
+        }
     }
     pending_buffers.push_back(std::move(out));
 }

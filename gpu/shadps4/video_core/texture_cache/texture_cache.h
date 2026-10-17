@@ -107,7 +107,15 @@ public:
     /// Invalidates any image in the logical page range.
     void InvalidateMemory(VAddr addr, size_t size);
 
-    /// Marks an image as dirty if it exists at the provided address.
+    /// Backing writes bypass fault tracking. Publish invalidations on the cache-owning thread.
+    void NoteBackingWrite(VAddr address, u64 size);
+
+    /// Scene boundary: retire CPU-backed identities without downloading old GPU contents.
+    u64 PrepareForGuestStateHandoff();
+    /// Guest ranges whose current image contents cannot be rebuilt from CPU backing.
+    std::vector<std::pair<VAddr, VAddr>> GpuOwnedRangesForHandoff();
+
+    /// Marks every image overlapping the buffer-write range dirty, including interior mips.
     void InvalidateMemoryFromGPU(VAddr address, size_t max_size);
 
     /// Evicts any images that overlap the unmapped range.
@@ -115,6 +123,21 @@ public:
 
     /// Schedules a copy of pending images for download back to CPU memory.
     void ProcessDownloadImages();
+
+    /// Protects a GPU-written image until the guest CPU actually reads its page.
+    void TrackImageForCpuReadback(ImageId image_id);
+
+    /// Publishes CPU-read-tracked images sharing the faulted guest page.
+    void ReadMemory(VAddr addr, u64 size, bool assume_locks);
+
+    /// Queue a GPU-written image for guest-memory writeback at the next submit.
+    void AddDownload(ImageId image_id);
+
+    /// Track render targets so same-address, smaller exposure views can be refreshed.
+    void RecordRtWrite(VAddr address, ImageId image_id);
+    [[nodiscard]] bool CopyFromLastRt(VAddr address, ImageId texture_id, u32 copy_width,
+                                      u32 copy_height);
+    void ClearRtRecords();
 
     /// Retrieves the image handle of the image with the provided attributes.
     [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt = false);
@@ -149,6 +172,7 @@ public:
         constexpr u32 Dirty = static_cast<u32>(ImageFlagBits::Dirty);
         constexpr u32 Registered = static_cast<u32>(ImageFlagBits::Registered);
         return (flags & (Dirty | Registered)) == Registered &&
+               !has_backing_writes.load(std::memory_order_acquire) &&
                image.track_addr == image.guest_begin && image.track_addr_end == image.guest_end &&
                image.lru_touched_tick == gc_tick;
     }
@@ -166,12 +190,14 @@ public:
             constexpr u32 Dirty = static_cast<u32>(ImageFlagBits::Dirty);
             constexpr u32 Registered = static_cast<u32>(ImageFlagBits::Registered);
             if ((flags & (Dirty | Registered)) == Registered &&
+                !has_backing_writes.load(std::memory_order_acquire) &&
                 image.track_addr == image.guest_begin && image.track_addr_end == image.guest_end &&
                 image.lru_touched_tick == gc_tick) {
                 return;
             }
         }
         std::scoped_lock lock{mutex};
+        ApplyBackingWrites();
         Image& image = slot_images[image_id];
         TrackImage(image_id);
         TouchImage(image);
@@ -297,10 +323,6 @@ public:
     /// Runs the garbage collector.
     void RunGarbageCollector();
 
-    /// Samples device/cache pressure without walking the LRU lists. Call from the renderer's
-    /// throttled pressure-poll path, not once per guest draw or submission.
-    [[nodiscard]] bool IsGarbageCollectionNeeded();
-
     template <typename Func>
     void ForEachImageInRegion(VAddr cpu_addr, size_t size, Func&& func) {
         using FuncReturn = typename std::invoke_result<Func, ImageId, Image&>::type;
@@ -381,10 +403,13 @@ private:
 
     /// Stop tracking CPU reads and writes for image
     void UntrackImage(ImageId image_id);
+    void UntrackImageForCpuReadback(ImageId image_id);
     void UntrackImageHead(ImageId image_id);
     void UntrackImageTail(ImageId image_id);
 
     void MarkAsMaybeDirty(ImageId image_id, Image& image);
+    u64 MaybeDirtyHash(const Image& image) const;
+    void ApplyBackingWrites();
 
     /// Removes the image and any views/surface metas that reference it.
     void DeleteImage(ImageId image_id);
@@ -400,7 +425,6 @@ private:
 
     void GarbageCollectImages();
     void GarbageCollectSamplers();
-    void UpdateGcMemoryThresholds();
 
 private:
     const Vulkan::Instance& instance;
@@ -415,6 +439,13 @@ private:
     Common::SlotVector<ImageView> slot_image_views;
     tsl::robin_map<u64, Sampler> samplers;
     std::unordered_set<ImageId> download_images;
+    tsl::robin_map<u64, u32> cpu_readback_page_refs;
+    mutable std::mutex cpu_readback_pages_mutex;
+    struct RenderTargetRecord {
+        ImageId image_id{};
+        u64 image_uid{};
+    };
+    tsl::robin_map<VAddr, RenderTargetRecord> last_rt_address;
     u64 total_used_memory = 0;
     u64 gc_evictions = 0, gc_downloads = 0; ///< bbport: pressure report
     std::chrono::steady_clock::time_point gc_report_time{};
@@ -431,6 +462,9 @@ private:
     const bool readback_linear_images;
     PageTable page_table;
     std::mutex mutex;
+    std::mutex backing_writes_mutex;
+    std::vector<std::pair<VAddr, u64>> backing_writes;
+    std::atomic<bool> has_backing_writes{false};
     // bbport: FindImage results for unchanged image registrations (guarded by `mutex`).
     struct FindImageCacheEntry {
         VAddr address = 0;

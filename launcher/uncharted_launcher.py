@@ -33,7 +33,7 @@ CONFIG_FILE = CONFIG_DIR / 'settings.json'
 NAME = 'Uncharted'
 AUTHOR = 'Manohar Padul (Mindro)'
 # Launcher version displayed in the sidebar.
-VERSION = '0.0.1 beta'
+VERSION = '0.0.1'
 MAX_LOG_LINES = 6000
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
@@ -393,6 +393,10 @@ def game_environment(s, start=None):
         if '=' in item:
             key, value = item.split('=', 1)
             env[key] = value
+    # One-shot diagnostic scripts set this in the parent process. Keep that explicit
+    # request from being masked by a stale saved Advanced/extra_env entry.
+    if 'BB_FRAME_STATS' in os.environ:
+        env['BB_FRAME_STATS'] = os.environ['BB_FRAME_STATS']
     env['PYTHONUNBUFFERED'] = '1'
     env['PYTHONIOENCODING'] = 'utf-8'
     return env

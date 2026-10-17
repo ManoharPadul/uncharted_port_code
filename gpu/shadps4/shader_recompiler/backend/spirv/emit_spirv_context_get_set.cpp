@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/assert.h"
-#include "common/uncharted_title.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
@@ -67,10 +66,10 @@ Id EmitReadConst(EmitContext& ctx, IR::Inst* inst, Id addr, Id offset) {
         return ctx.EmitFlatbufferLoad(
             ctx.OpIAdd(ctx.U32[1], ctx.ConstU32(flatbuf_off_dw & 0xFFFFu), index));
     }
-    const bool u3_gpu_material_reads =
-        Common::Uncharted::IsUncharted3ExecutableSelected() &&
-        ctx.sw_stage == SwStage::Fragment && ctx.info.pgm_hash == 0xc6ee45bbULL;
-    if (!EmulatorSettings.IsDirectMemoryAccessEnabled() && !u3_gpu_material_reads) {
+    // Shader analysis also enables DMA for U3's verified material program when
+    // global DMA is off. Use the same decision that creates the BDA resources
+    // and read_const_dynamic helper, rather than silently loading flatbuf[0].
+    if (!ctx.info.uses_dma) {
         return ctx.EmitFlatbufferLoad(ctx.ConstU32(flatbuf_off_dw));
     }
     if (flatbuf_off_dw == 0) {

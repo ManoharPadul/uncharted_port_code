@@ -163,7 +163,14 @@ static LONG fatal_exception(EXCEPTION_POINTERS *info) {
     const CONTEXT *c=info->ContextRecord;
     char where[MAX_PATH+64];
     describe_address(where,sizeof(where),(uintptr_t)c->Rip);
-    if (record->ExceptionCode==EXCEPTION_ACCESS_VIOLATION && record->NumberParameters>=2)
+    unsigned char opcode[2]={0}; SIZE_T opcode_size=0;
+    int guest_halt=image && c->Rip-(uintptr_t)image<0x20000000 &&
+        ReadProcessMemory(GetCurrentProcess(),(void *)(uintptr_t)c->Rip,opcode,sizeof(opcode),&opcode_size) &&
+        opcode_size==sizeof(opcode) && opcode[0]==0xcd && opcode[1]==0x41;
+    if (guest_halt)
+        fprintf(stderr,"Fault: explicit guest assertion/halt (int 0x41) at %s (thread %lu)\n",
+                where,GetCurrentThreadId());
+    else if (record->ExceptionCode==EXCEPTION_ACCESS_VIOLATION && record->NumberParameters>=2)
         fprintf(stderr,"Fault: %s access to %p at %s (thread %lu)\n",
                 record->ExceptionInformation[0]==1 ? "write" : record->ExceptionInformation[0]==8 ? "execute" : "read",
                 (void *)record->ExceptionInformation[1],where,GetCurrentThreadId());
@@ -171,6 +178,9 @@ static LONG fatal_exception(EXCEPTION_POINTERS *info) {
         fprintf(stderr,"Fault: exception 0x%08lx at %s (thread %lu)\n",record->ExceptionCode,where,GetCurrentThreadId());
     fprintf(stderr,"  rax=%016llx rbx=%016llx rcx=%016llx rdx=%016llx\n  rsi=%016llx rdi=%016llx rbp=%016llx rsp=%016llx\n",
             c->Rax,c->Rbx,c->Rcx,c->Rdx,c->Rsi,c->Rdi,c->Rbp,c->Rsp);
+    fprintf(stderr,"  r8 =%016llx r9 =%016llx r10=%016llx r11=%016llx\n"
+                   "  r12=%016llx r13=%016llx r14=%016llx r15=%016llx\n",
+            c->R8,c->R9,c->R10,c->R11,c->R12,c->R13,c->R14,c->R15);
     if (gpu_enabled) bbgpu_dump_guest_writes(info);
     /* rbp chain (guest and host code keep frame pointers). */
     uintptr_t rbp=(uintptr_t)c->Rbp;
@@ -621,57 +631,6 @@ static void install_game_callbacks(Segment *segments, uint64_t ns, uint64_t imag
         printf("Callbacks: %s at %#" PRIx64 "\n",c->name,c->offset);
     }
 }
-/* Naughty Dog's idle job workers spin on an RDTSC loop before taking the game's existing event
- * wait. This signature-checked branch patch is scoped to the collection and split Uncharted
- * installs. Any unknown executable revision or ambiguous match fails closed. */
-static int patch_unchar_job_worker_spin_backoff(Segment *segments, uint64_t ns,
-                                                const char *serial) {
-    static const unsigned char signature[]={
-        0x48,0x85,0xd2,0x0f,0x8e,0xa0,0xfd,0xff,0xff,0x4d,0x89,0xf0,0x4c,0x39,0xda,
-        0x0f,0x86,0x94,0xfd,0xff,0xff,0x4c,0x89,0x5d,0xa0,0x49,0x8b,0x3f,0x4c,0x8b,
-        0x87,0x00,0x01,0x00,0x00,
-    };
-    static const unsigned char expected_branch[]={0x0f,0x86,0x94,0xfd,0xff,0xff};
-    const char *disable=getenv("SHADPS4_DISABLE_UNCHARTED_JOB_WORKER_SPIN_BACKOFF");
-    if (!serial || (strcmp(serial,"CUSA02320") && strcmp(serial,"CUSA02343") &&
-                    strcmp(serial,"CUSA02344") && strcmp(serial,"CUSA03280") &&
-                    strcmp(serial,"CUSA03281") && strcmp(serial,"CUSA03282"))) return 0;
-    if (disable && *disable && strcmp(disable,"0") && strcmp(disable,"false") &&
-        strcmp(disable,"FALSE") && strcmp(disable,"off") && strcmp(disable,"OFF")) {
-        printf("CPU: Uncharted idle-worker spin backoff disabled by environment\n");
-        return 0;
-    }
-
-    unsigned char *branch=NULL;
-    size_t match_count=0;
-    for (uint64_t s=0;s<ns;++s) {
-        if (!(segments[s].flags&1) || segments[s].size<sizeof(signature)) continue;
-        for (uint64_t offset=0;offset<=segments[s].size-sizeof(signature);++offset) {
-            unsigned char *candidate=image+segments[s].address+offset;
-            if (memcmp(candidate,signature,sizeof(signature))) continue;
-            ++match_count;
-            branch=candidate+15;
-        }
-    }
-    if (match_count!=1) {
-        printf("CPU: Uncharted idle-worker spin backoff rejected (expected one signature, found %zu)\n",
-               match_count);
-        return 0;
-    }
-    if (memcmp(branch,expected_branch,sizeof(expected_branch))) {
-        printf("CPU: Uncharted idle-worker spin backoff rejected (branch bytes changed)\n");
-        return 0;
-    }
-    memset(branch,0x90,sizeof(expected_branch));
-#ifdef _WIN32
-    FlushInstructionCache(GetCurrentProcess(),branch,sizeof(expected_branch));
-#else
-    __builtin___clear_cache((char *)branch,(char *)(branch+sizeof(expected_branch)));
-#endif
-    printf("CPU: Uncharted idle-worker spin backoff active for %s; original wait path retained\n",
-           serial);
-    return 1;
-}
 /* Naughty Dog's FrameBegin (ndlib/render/fg-draw-mgr.cpp) asserts that the frame it recycles,
  * three back, has its GPU end-of-pipe tick (set by the game's EOP interrupt handler). It never
  * waits: on PS4 the GPU always keeps up. Here the GPU side can fall behind (shaders building on a
@@ -686,21 +645,40 @@ static void patch_eop_tick_wait(uint64_t image_size) {
     if (!text) return;
     int patched=0;
     for (uint64_t at=0;at+7<=image_size;++at) {
-        /* lea rdi, [rip+rel32] -> the message */
-        if (image[at]!=0x48 || image[at+1]!=0x8d || image[at+2]!=0x3d) continue;
+        /* RIP-relative LEA of the exact assertion string, any destination register. */
+        if (image[at]<0x48 || image[at]>0x4f || image[at+1]!=0x8d ||
+            (image[at+2]&0xc7)!=0x05) continue;
         int32_t rel; memcpy(&rel,image+at+3,4);
-        if (image+at+7+rel!=text) continue;
-        /* Up to 64 bytes before: cmp qword [reg+disp32], 0 (48/49 83 /7, mod 10) ; jne past it */
-        for (uint64_t back=10;back<=64 && back<=at;++back) {
-            unsigned char *c=image+at-back;
-            if ((c[0]!=0x48 && c[0]!=0x49) || c[1]!=0x83 || (c[2]&0xf8)!=0xb8 || (c[2]&7)==4 ||
-                c[7]!=0x00 || c[8]!=0x75) continue;
-            unsigned char *jne=c+8, *ok=jne+2+(int8_t)jne[1];
-            if (ok<=image+at || jne[2]!=0xe8) continue;
-            /* after the jne: pause; jmp back to the cmp */
-            jne[2]=0xf3; jne[3]=0x90; jne[4]=0xeb; jne[5]=(unsigned char)(int8_t)(c-(jne+6));
+        if ((int64_t)at+7+rel!=(int64_t)(text-image)) continue;
+        /* Match both plain and SIB-addressed disp32 compares. Some versions prepare
+         * arguments before the assertion call, and use a near rather than short JNE. */
+        for (uint64_t back=10;back<=128 && back<=at;++back) {
+            const uint64_t cmp_off=at-back;
+            unsigned char *c=image+cmp_off;
+            if (c[0]<0x48 || c[0]>0x4f || c[1]!=0x83 || (c[2]&0xf8)!=0xb8) continue;
+            const uint64_t cmp_len=8+((c[2]&7)==4);
+            if (cmp_off+cmp_len+2>image_size || c[cmp_len-1]!=0) continue;
+            unsigned char *jne=c+cmp_len;
+            uint64_t branch_len=0;
+            int64_t target=0;
+            if (jne[0]==0x75) {
+                branch_len=2;
+                target=(int64_t)(cmp_off+cmp_len+2)+(int8_t)jne[1];
+            } else if (jne[0]==0x0f && jne[1]==0x85 && cmp_off+cmp_len+6<=image_size) {
+                int32_t displacement; memcpy(&displacement,jne+2,4);
+                branch_len=6;
+                target=(int64_t)(cmp_off+cmp_len+6)+displacement;
+            } else continue;
+            const uint64_t wait_off=cmp_off+cmp_len+branch_len;
+            if (target<(int64_t)(at+7) || target>=(int64_t)image_size ||
+                wait_off+4>at || wait_off+4>image_size) continue;
+            const int64_t loop=(int64_t)cmp_off-(int64_t)(wait_off+4);
+            if (loop<INT8_MIN || loop>INT8_MAX) continue;
+            /* Only replace assertion fallthrough; preserve its original success branch. */
+            unsigned char *wait=image+wait_off;
+            wait[0]=0xf3; wait[1]=0x90; wait[2]=0xeb; wait[3]=(unsigned char)(int8_t)loop;
             printf("Frame pacing: the EOP tick check at %#" PRIx64 " waits for the GPU\n",
-                   (uint64_t)(c-image));
+                   cmp_off);
             ++patched;
             break;
         }
@@ -987,7 +965,6 @@ int main(int argc, char **argv) {
     {
         uint64_t image_end=0;
         for (uint64_t s=0;s<ns;++s) if (segments[s].address+segments[s].size>image_end) image_end=segments[s].address+segments[s].size;
-        patch_unchar_job_worker_spin_backoff(segments, ns, serial);
         install_game_callbacks(segments, ns, image_end);
         patch_eop_tick_wait(image_end);
     }

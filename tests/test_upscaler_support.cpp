@@ -3,13 +3,25 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <initializer_list>
 #include <unistd.h>
 #include "bbport_settings.h"
 
+#ifdef _WIN32
+static void setenv(const char* name, const char* value, int) {
+    assert(_putenv_s(name, value) == 0);
+}
+static void unsetenv(const char* name) {
+    assert(_putenv_s(name, "") == 0);
+}
+#endif
+
 int main() {
     using namespace BbSettings;
-    char path[] = "/tmp/bbport-upscaler-test-XXXXXX";
+    auto temporary = (std::filesystem::temp_directory_path() /
+                      "uncharted-upscaler-test-XXXXXX").string();
+    char* path = temporary.data();
     const int fd = mkstemp(path);
     assert(fd >= 0);
     close(fd);

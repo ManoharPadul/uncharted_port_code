@@ -95,10 +95,12 @@ public:
 
     /// Flushes any GPU modified buffer in the logical page range back to CPU memory.
     void ReadMemory(VAddr device_addr, u64 size, bool is_write = false, bool assume_locks = false);
-
-    /// Preserves guest-visible GPU writes before U2/U3 replace scene state at a save/movie
-    /// handoff. Must be called on the GPU command thread after pending work has completed.
-    u64 PrepareForGuestStateHandoff();
+    /// Bounded material-copy source readback; refuses unresolved CPU/GPU shadow ownership.
+    bool PrepareMaterialSource(VAddr address, u64 size);
+    /// Publish a small material constant to both guest RAM and the GPU in stream order.
+    bool WriteMaterialConstant(VAddr address, const void* data, u64 size);
+    /// Transition-only refresh of resident CPU-owned bytes; never reads old GPU data back.
+    u64 RefreshCpuOwnedForHandoff();
 
     /// Finds a buffer for the specified region.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(VAddr device_addr, u32 size,
@@ -160,7 +162,7 @@ private:
 
     void EnsureResident(const Buffer* arena, u64 first_block, u64 last_block);
 
-    void DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size);
+    void DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size, bool exact = false);
 
     bool SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size, bool is_written,
                            bool is_texel_buffer);

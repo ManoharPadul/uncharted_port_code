@@ -12,12 +12,15 @@
 #include "common/uncharted_title.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
+#include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
+#include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/host_compatibility.h"
+#include "video_core/texture_cache/coherency_policy.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/texture_cache/tile_manager.h"
 
@@ -72,6 +75,163 @@ void TextureCache::ProcessDownloadImages() {
     download_images.clear();
 }
 
+void TextureCache::AddDownload(ImageId image_id) {
+    if (!image_id) {
+        return;
+    }
+    std::unique_lock lk{download_images_mutex};
+    download_images.emplace(image_id);
+}
+
+void TextureCache::TrackImageForCpuReadback(ImageId image_id) {
+    std::scoped_lock lock{mutex};
+    if (!slot_images.is_allocated(image_id)) {
+        return;
+    }
+    Image& image = slot_images[image_id];
+    if (False(image.flags & ImageFlagBits::Registered) ||
+        True(image.flags & ImageFlagBits::CpuReadbackTracked) || image.info.guest_address == 0 ||
+        image.info.guest_size == 0) {
+        return;
+    }
+
+    image.flags |= ImageFlagBits::CpuReadbackTracked;
+    std::vector<VAddr> newly_watched_pages;
+    {
+        std::scoped_lock page_lock{cpu_readback_pages_mutex};
+        ForEachPage(image.info.guest_address, image.info.guest_size, [&](u64 page) {
+            auto& refs = cpu_readback_page_refs[page];
+            if (refs++ == 0) {
+                newly_watched_pages.push_back(page << PageShift);
+            }
+        });
+    }
+    for (const VAddr page_addr : newly_watched_pages) {
+        tracker.UpdatePageReadWatchers<true>(page_addr, 1ULL << PageShift);
+    }
+}
+
+void TextureCache::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
+    if (size == 0) {
+        return;
+    }
+    bool tracked_page = false;
+    {
+        std::scoped_lock page_lock{cpu_readback_pages_mutex};
+        ForEachPage(addr, size, [this, &tracked_page](u64 page) {
+            tracked_page = cpu_readback_page_refs.contains(page);
+            return tracked_page;
+        });
+    }
+    if (!tracked_page) {
+        return;
+    }
+
+    const VAddr pages_begin = PageManager::GetPageAddr(addr);
+    const VAddr pages_end = PageManager::GetNextPageAddr(addr + size - 1);
+    const auto readback = [this, pages_begin, pages_end] {
+        std::scoped_lock lock{mutex};
+        ImageIds readback_images;
+        ForEachImageInRegion(pages_begin, pages_end - pages_begin,
+                             [&readback_images](ImageId image_id, Image& image) {
+                                 if (True(image.flags & ImageFlagBits::CpuReadbackTracked)) {
+                                     readback_images.push_back(image_id);
+                                 }
+                             });
+        for (const ImageId image_id : readback_images) {
+            if (slot_images.is_allocated(image_id)) {
+                DownloadImageMemory(image_id, true);
+                UntrackImageForCpuReadback(image_id);
+            }
+        }
+    };
+    if (assume_locks) {
+        readback();
+    } else {
+        liverpool->SendCommand<true>(readback);
+    }
+}
+
+void TextureCache::RecordRtWrite(VAddr address, ImageId image_id) {
+    if (!address || !image_id || !slot_images.is_allocated(image_id)) {
+        return;
+    }
+    const auto& image = slot_images[image_id];
+    last_rt_address.insert_or_assign(address,
+                                     RenderTargetRecord{.image_id = image_id,
+                                                        .image_uid = image.image_uid});
+}
+
+bool TextureCache::CopyFromLastRt(VAddr address, ImageId texture_id, u32 copy_width,
+                                  u32 copy_height) {
+    auto it = last_rt_address.find(address);
+    if (it == last_rt_address.end() || !slot_images.is_allocated(texture_id)) {
+        return false;
+    }
+
+    const auto record = it->second;
+    if (!slot_images.is_allocated(record.image_id) ||
+        slot_images[record.image_id].image_uid != record.image_uid) {
+        last_rt_address.erase(it);
+        return false;
+    }
+    if (record.image_id == texture_id) {
+        return false;
+    }
+
+    auto& source = slot_images[record.image_id];
+    auto& destination = slot_images[texture_id];
+    if (source.backing == destination.backing || source.info.guest_address != address ||
+        destination.info.guest_address != address || source.info.props.is_depth ||
+        destination.info.props.is_depth || source.info.pixel_format != destination.info.pixel_format ||
+        source.info.type != AmdGpu::ImageType::Color2D ||
+        destination.info.type != AmdGpu::ImageType::Color2D || source.info.num_samples != 1 ||
+        destination.info.num_samples != 1 || source.info.resources.levels != 1 ||
+        destination.info.resources.levels != 1 || source.info.resources.layers != 1 ||
+        destination.info.resources.layers != 1 || copy_width == 0 || copy_height == 0 ||
+        copy_width > source.info.size.width || copy_height > source.info.size.height ||
+        copy_width > destination.info.size.width || copy_height > destination.info.size.height ||
+        (source.info.size.width <= copy_width && source.info.size.height <= copy_height)) {
+        return false;
+    }
+
+    // Initialize a newly-created alias from guest memory before the GPU copy becomes its
+    // authoritative contents; FindTexture's normal refresh must not overwrite the copy later.
+    UpdateImage(texture_id);
+    runtime.Transit(&source, vk::ImageLayout::eTransferSrcOptimal,
+                    vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferRead);
+    runtime.Transit(&destination, vk::ImageLayout::eTransferDstOptimal,
+                    vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferWrite);
+    runtime.FlushBarriers();
+
+    const vk::ImageCopy region{
+        .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+        .srcOffset = {0, 0, 0},
+        .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+        .dstOffset = {0, 0, 0},
+        .extent = {copy_width, copy_height, 1},
+    };
+    scheduler.Record([source_image = source.GetImage(), destination_image = destination.GetImage(),
+                      region](vk::CommandBuffer cmdbuf) {
+        cmdbuf.copyImage(source_image, vk::ImageLayout::eTransferSrcOptimal, destination_image,
+                         vk::ImageLayout::eTransferDstOptimal, region);
+    });
+    destination.flags |= ImageFlagBits::GpuModified;
+
+    static std::atomic<u32> reports{0};
+    if (reports.fetch_add(1, std::memory_order_relaxed) < 8) {
+        LOG_INFO(Render_Vulkan,
+                 "Uncharted exposure alias copy {:#x}: {}x{} -> {}x{} ({})", address,
+                 source.info.size.width, source.info.size.height, copy_width, copy_height,
+                 vk::to_string(source.info.pixel_format));
+    }
+    return true;
+}
+
+void TextureCache::ClearRtRecords() {
+    last_rt_address.clear();
+}
+
 void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     Image& image = slot_images[image_id];
     if (False(image.flags & ImageFlagBits::GpuModified)) {
@@ -114,14 +274,84 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     }
 }
 
+u64 TextureCache::MaybeDirtyHash(const Image& image) const {
+    return Coherency::GuestHash(std::bit_cast<const u8*>(image.info.guest_address),
+                                image.info.guest_size);
+}
+
 void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
     if (image.hash == 0) {
         // Initialize hash
-        const u8* addr = std::bit_cast<u8*>(image.info.guest_address);
-        image.hash = XXH3_64bits(addr, image.info.guest_size);
+        image.hash = MaybeDirtyHash(image);
     }
     image.flags |= ImageFlagBits::MaybeCpuDirty;
     UntrackImage(image_id);
+}
+
+void TextureCache::NoteBackingWrite(VAddr address, u64 size) {
+    if (!size) {
+        return;
+    }
+    std::scoped_lock lock{backing_writes_mutex};
+    backing_writes.emplace_back(address, size);
+    has_backing_writes.store(true, std::memory_order_release);
+}
+
+void TextureCache::ApplyBackingWrites() {
+    if (!has_backing_writes.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::vector<std::pair<VAddr, u64>> writes;
+    {
+        std::scoped_lock lock{backing_writes_mutex};
+        writes.swap(backing_writes);
+        has_backing_writes.store(false, std::memory_order_release);
+    }
+    for (const auto& [address, size] : writes) {
+        ForEachImageInRegion(address, size, [&](ImageId image_id, Image& image) {
+            // A GPU-owned image already contains the authoritative texels.
+            if (True(image.flags & ImageFlagBits::GpuModified)) {
+                return;
+            }
+            image.flags |= ImageFlagBits::CpuDirty;
+            UntrackImage(image_id);
+        });
+    }
+}
+
+std::vector<std::pair<VAddr, VAddr>> TextureCache::GpuOwnedRangesForHandoff() {
+    std::scoped_lock lock{mutex};
+    std::vector<std::pair<VAddr, VAddr>> ranges;
+    lru_cache.ForEachItemBelow(~u64{0}, [&](ImageId id) {
+        const auto& image = slot_images[id];
+        if (image.info.guest_address && !Coherency::CpuAuthoritative(
+                True(image.flags & ImageFlagBits::GpuModified),
+                True(image.flags & ImageFlagBits::GpuDirty))) {
+            ranges.emplace_back(image.info.guest_address,
+                                image.info.guest_address + image.info.guest_size);
+        }
+    });
+    return ranges;
+}
+
+u64 TextureCache::PrepareForGuestStateHandoff() {
+    std::scoped_lock lock{mutex};
+    ApplyBackingWrites();
+    ImageIds retired;
+    lru_cache.ForEachItemBelow(gc_tick, [&](ImageId id) {
+        const auto& image = slot_images[id];
+        if (image.info.guest_address && Coherency::CpuAuthoritative(
+                True(image.flags & ImageFlagBits::GpuModified),
+                True(image.flags & ImageFlagBits::GpuDirty))) {
+            retired.push_back(id);
+        }
+    });
+    for (const auto id : retired) {
+        FreeImage(id);
+    }
+    // Render-target aliases must be rediscovered in the incoming scene.
+    ClearRtRecords();
+    return retired.size();
 }
 
 void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
@@ -156,12 +386,26 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
 }
 
 void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
+    if (!max_size) {
+        return;
+    }
     std::scoped_lock lock{mutex};
     ForEachImageInRegion(address, max_size, [&](ImageId image_id, Image& image) {
-        // Only consider images that match base address.
-        // TODO: Maybe also consider subresources
-        if (image.info.guest_address != address) {
+        // Buffer writes can update a mip/interior range or contain several image aliases.
+        // CPU hashes do not observe GPU writes, so every overlapping image must refresh
+        // even if its CPU-side mip baseline is unchanged. Leave unrelated same-page
+        // images alone; do not discard their authoritative GPU texels.
+        if (!Coherency::GpuWriteOverlapsImage(image.info.guest_address, image.info.guest_size,
+                                              address, max_size)) {
             return;
+        }
+        static u32 reports = 0; // Cache mutex held; bounded evidence, no steady-state logging.
+        if (reports < 8 && False(image.flags & ImageFlagBits::GpuDirty)) {
+            ++reports;
+            LOG_WARNING(Render_Vulkan,
+                        "Buffer-to-texture alias refresh: write {:#x}+{} image {:#x}+{} ({}x{})",
+                        address, max_size, image.info.guest_address, image.info.guest_size,
+                        image.info.size.width, image.info.size.height);
         }
         // Ensure image is reuploaded when accessed again.
         image.flags |= ImageFlagBits::GpuDirty;
@@ -486,18 +730,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     auto& new_image = slot_images[new_image_id];
 
     RefreshImage(new_image);
-    // U1 can expand a clean guest-backed texture after a frontend/movie ownership handoff.
-    // RefreshImage(new_image) has already uploaded the current guest contents; copying the
-    // smaller cached alias over it can restore stale array layers and cause blue/rainbow textures.
-    // Preserve the copy for GPU-authored, render-target, and depth images, where the host image
-    // may still be the authoritative source.
-    const bool skip_clean_guest_texture_copy =
-        Common::Uncharted::IsUncharted1ExecutableSelected() && src_image.usage.texture &&
-        !src_image.usage.render_target && !src_image.usage.depth_target &&
-        False(src_image.flags & (ImageFlagBits::GpuModified | ImageFlagBits::GpuDirty));
-    if (!skip_clean_guest_texture_copy) {
-        runtime.CopyImage(&src_image, &new_image);
-    }
+    runtime.CopyImage(&src_image, &new_image);
 
     if (src_image.binding.is_bound || src_image.binding.is_target) {
         src_image.binding.needs_rebind = 1u;
@@ -604,7 +837,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         if (exact_fmt && info.pixel_format != image_resolved.info.pixel_format) {
             // Cannot reuse this image as we need the exact requested format.
             image_id = {};
-        } else if (image_resolved.info.resources < info.resources) {
+        } else if (!image_resolved.info.resources.CanContain(info.resources)) {
             // The image was clearly picked up wrong.
             FreeImage(image_id);
             image_id = {};
@@ -752,7 +985,10 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
         ImageId stencil_id{};
         ForEachImageInRegion(desc.info.stencil_addr, desc.info.stencil_size,
                              [&](ImageId image_id, Image& image) {
-                                 if (image.info.guest_address == desc.info.stencil_addr) {
+                                 if (image.info.guest_address == desc.info.stencil_addr &&
+                                     (image.info.pixel_format == vk::Format::eUndefined ||
+                                      Vulkan::LiverpoolToVK::IsFormatStencilCompatible(
+                                          image.info.pixel_format))) {
                                      stencil_id = image_id;
                                  }
                              });
@@ -783,17 +1019,8 @@ void TextureCache::RefreshImage(Image& image) {
 
     if (True(image.flags & ImageFlagBits::MaybeCpuDirty) &&
         False(image.flags & ImageFlagBits::CpuDirty)) {
-        // The image size should be less than page size to be considered MaybeCpuDirty
-        // So this calculation should be very uncommon and reasonably fast
-        // For now we'll just check up to 64 first pixels
-        const auto addr = std::bit_cast<u8*>(image.info.guest_address);
-        const u32 w = std::min(image.info.size.width, u32(8));
-        const u32 h = std::min(image.info.size.height, u32(8));
-
-        const u32 s_w = image.info.props.is_block ? Common::DivCeil(w, 4u) : w;
-        const u32 s_h = image.info.props.is_block ? Common::DivCeil(h, 4u) : h;
-        const u32 size = s_w * s_h * (image.info.num_bits / 8);
-        const u64 hash = XXH3_64bits(addr, size);
+        // Compare exactly the same range used by MarkAsMaybeDirty.
+        const u64 hash = MaybeDirtyHash(image);
         if (image.hash == hash) {
             image.flags &= ~ImageFlagBits::MaybeCpuDirty;
             return;
@@ -816,13 +1043,16 @@ void TextureCache::RefreshImage(Image& image) {
         const auto [mip_size, mip_pitch, mip_height, mip_offset] = image.info.mips_layout[m];
 
         // Protect GPU modified resources from accidental CPU reuploads.
-        if (is_gpu_modified && !is_gpu_dirty) {
-            const u8* addr = std::bit_cast<u8*>(image.info.guest_address);
-            const u64 hash = XXH3_64bits(addr + mip_offset, mip_size);
-            if (image.mip_hashes[m] == hash) {
+        // Do not hash every large streamed read-only texture on the GPU thread.
+        if (Coherency::TrackMipHash(is_gpu_modified, is_gpu_dirty, mip_size,
+                                    image.usage.storage, image.usage.render_target,
+                                    image.usage.depth_target)) {
+            const u8* mip_addr = std::bit_cast<const u8*>(image.info.guest_address) + mip_offset;
+            const u64 mip_hash = Coherency::GuestHash(mip_addr, mip_size);
+            if (Coherency::KeepGpuMip(is_gpu_modified, is_gpu_dirty, image.mip_hashes[m], mip_hash)) {
                 continue;
             }
-            image.mip_hashes[m] = hash;
+            image.mip_hashes[m] = mip_hash;
         }
 
         const u32 extent_width = mip_pitch ? std::min(mip_pitch, width) : width;
@@ -896,6 +1126,7 @@ void TextureCache::UnregisterImage(ImageId image_id) {
     Image& image = slot_images[image_id];
     ASSERT_MSG(True(image.flags & ImageFlagBits::Registered),
                "Trying to unregister an already unregistered image");
+    UntrackImageForCpuReadback(image_id);
     image.flags &= ~ImageFlagBits::Registered;
     ++registry_generation;
     lru_cache.Free(image.lru_id);
@@ -987,6 +1218,37 @@ void TextureCache::UntrackImage(ImageId image_id) {
     }
 }
 
+void TextureCache::UntrackImageForCpuReadback(ImageId image_id) {
+    Image& image = slot_images[image_id];
+    if (False(image.flags & ImageFlagBits::CpuReadbackTracked)) {
+        return;
+    }
+    image.flags &= ~ImageFlagBits::CpuReadbackTracked;
+    if (image.info.guest_address == 0 || image.info.guest_size == 0) {
+        return;
+    }
+
+    std::vector<VAddr> no_longer_watched_pages;
+    {
+        std::scoped_lock page_lock{cpu_readback_pages_mutex};
+        ForEachPage(image.info.guest_address, image.info.guest_size, [this,
+                                                                      &no_longer_watched_pages](
+                                                                         u64 page) {
+            const auto it = cpu_readback_page_refs.find(page);
+            ASSERT_MSG(it != cpu_readback_page_refs.end() && it->second != 0,
+                       "Missing CPU-readback image page reference for page {:#x}", page);
+            auto& refs = it.value();
+            if (--refs == 0) {
+                cpu_readback_page_refs.erase(it);
+                no_longer_watched_pages.push_back(page << PageShift);
+            }
+        });
+    }
+    for (const VAddr page_addr : no_longer_watched_pages) {
+        tracker.UpdatePageReadWatchers<false>(page_addr, 1ULL << PageShift);
+    }
+}
+
 void TextureCache::UntrackImageHead(ImageId image_id) {
     auto& image = slot_images[image_id];
     const auto image_begin = image.info.guest_address;
@@ -1024,42 +1286,27 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
     tracker.UpdatePageWatchers<false>(addr, size);
 }
 
-void TextureCache::UpdateGcMemoryThresholds() {
-    if (!instance.CanReportMemoryUsage()) {
-        return;
-    }
-    // The budget can shrink after startup on both integrated and discrete GPUs (for example,
-    // when the desktop compositor or another process allocates VRAM). Use the driver's current
-    // budget for every adapter so a small discrete GPU does not keep stale startup thresholds.
-    // BB_GC_BUDGET_MB=N: allow the same policy to be exercised with a fixed budget for testing.
-    static const u64 forced_budget = [] {
-        const char* env = std::getenv("BB_GC_BUDGET_MB");
-        return env ? std::strtoull(env, nullptr, 10) << 20 : 0;
-    }();
-    const u64 budget = forced_budget ? forced_budget : instance.GetDeviceMemoryBudgetNow();
-    if (budget != 0) {
-        trigger_gc_memory = budget / 10 * 7;
-        pressure_gc_memory = budget / 100 * 85;
-        critical_gc_memory = budget / 100 * 95;
-    }
-}
-
-bool TextureCache::IsGarbageCollectionNeeded() {
-    if (instance.CanReportMemoryUsage()) {
-        total_used_memory = instance.GetDeviceMemoryUsage();
-        UpdateGcMemoryThresholds();
-        if (total_used_memory >= trigger_gc_memory) {
-            return true;
-        }
-    }
-    std::scoped_lock lock{samplers_mutex};
-    return samplers.size() >= trigger_gc_samplers;
-}
-
 void TextureCache::GarbageCollectImages() {
     if (instance.CanReportMemoryUsage()) {
         total_used_memory = instance.GetDeviceMemoryUsage();
-        UpdateGcMemoryThresholds();
+        // bbport: on integrated GPUs (Steam Deck) the usage covers system-memory heaps holding
+        // much more than images (buffers backing guest memory), and the startup budget left
+        // ~1 GB after its 8 GB system reserve: usage stayed above the critical mark, so the
+        // collector evicted images used two or three frames ago on every submission and wrote
+        // GPU-written ones back. Compare with the driver's current budget instead.
+        // BB_GC_BUDGET_MB=N: this rule with a fixed budget on any GPU (tests on a desktop).
+        static const u64 forced_budget = [] {
+            const char* env = std::getenv("BB_GC_BUDGET_MB");
+            return env ? std::strtoull(env, nullptr, 10) << 20 : 0;
+        }();
+        if (instance.IsIntegrated() || forced_budget) {
+            const u64 budget = forced_budget ? forced_budget : instance.GetDeviceMemoryBudgetNow();
+            if (budget != 0) {
+                trigger_gc_memory = budget / 10 * 7;
+                pressure_gc_memory = budget / 100 * 85;
+                critical_gc_memory = budget / 100 * 95;
+            }
+        }
     }
     if (total_used_memory < trigger_gc_memory) {
         return;
@@ -1085,6 +1332,10 @@ void TextureCache::GarbageCollectImages() {
         auto& image = slot_images[image_id];
         const bool download = image.SafeToDownload();
         const bool tiled = image.info.IsTiled();
+        if (!Coherency::CanEvictImage(True(image.flags & ImageFlagBits::GpuModified),
+                                      download, tiled, pressured)) {
+            return false;
+        }
         if (tiled && download) {
             // This is a workaround for now. We can't handle non-linear image downloads.
             return false;
@@ -1163,7 +1414,11 @@ void TextureCache::GarbageCollectSamplers() {
             return true;
         }
         --num_deletions;
-        const size_t lru_id = samplers.at(hash).lru_id;
+        auto& sampler = samplers.at(hash);
+        const size_t lru_id = sampler.lru_id;
+        // Age does not prove submitted commands have stopped using this handle.
+        auto retired = std::make_shared<Sampler>(std::move(sampler));
+        scheduler.DeferOperation([retired] {});
         samplers.erase(hash);
         sampler_lru_cache.Free(lru_id);
         return false;
@@ -1185,6 +1440,10 @@ void TextureCache::RunGarbageCollector() {
         ++gc_tick;
     };
 
+    {
+        std::scoped_lock lock{mutex};
+        ApplyBackingWrites();
+    }
     GarbageCollectImages();
     GarbageCollectSamplers();
 }

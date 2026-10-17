@@ -866,8 +866,10 @@ void SaveDataDialogUi() {
     const ImVec2 margin(22.0f * scale, 22.0f * scale);
     const bool confirmation = savedata_request.view == 2;
     ImVec2 pos(viewport->WorkPos.x + margin.x, viewport->WorkPos.y + margin.y);
-    ImVec2 size(viewport->WorkSize.x - 2.0f * margin.x,
-                viewport->WorkSize.y - 2.0f * margin.y);
+    ImVec2 size(std::min(viewport->WorkSize.x - 2.0f * margin.x, 1280.0f * scale),
+                std::min(viewport->WorkSize.y - 2.0f * margin.y, 820.0f * scale));
+    pos = ImVec2(viewport->WorkPos.x + (viewport->WorkSize.x - size.x) * 0.5f,
+                 viewport->WorkPos.y + (viewport->WorkSize.y - size.y) * 0.5f);
     if (confirmation) {
         size = ImVec2(std::min(viewport->WorkSize.x - 2.0f * margin.x, 760.0f * scale),
                       std::min(viewport->WorkSize.y - 2.0f * margin.y, 350.0f * scale));

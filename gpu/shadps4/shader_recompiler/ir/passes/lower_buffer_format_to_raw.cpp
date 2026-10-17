@@ -3,12 +3,12 @@
 
 #include "shader_recompiler/info.h"
 #include "common/logging/log.h"
-#include "common/uncharted_title.h"
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/ir/reinterpret.h"
 #include "video_core/amdgpu/resource.h"
+#include "video_core/amdgpu/resource_validation.h"
 
 namespace Shader::Optimization {
 
@@ -201,60 +201,28 @@ static void LowerBufferFormatInst(IR::Block& block, IR::Inst& inst, Info& info) 
     const auto is_inst_typed = flags.inst_data_fmt != AmdGpu::DataFormat::FormatInvalid;
     auto data_format =
         is_inst_typed ? AmdGpu::RemapDataFormat(flags.inst_data_fmt.Value()) : buffer.GetDataFmt();
-    // U3's material compute shader may see a reserved SRT format nibble. Treat that descriptor
-    // as invalid instead of lowering it as an ordinary packed buffer.
-    const bool u3_reserved_descriptor =
-        Common::Uncharted::IsUncharted3ExecutableSelected() && info.pgm_hash == 0x7fdd6f1eULL &&
-        !is_inst_typed && static_cast<u32>(data_format) == 15;
-    if (u3_reserved_descriptor) {
-        LOG_ERROR(Render_Recompiler,
-                  "U3 ignored reserved formatted-buffer descriptor: shader={:#x}, buffer={}, "
-                  "pc={:#x}, opcode={}, address={:#x}, records={}, stride={}, "
-                  "data_format={}, number_format={}, written={}",
-                  info.pgm_hash, buffer_index, flags.pc.Value(), inst.GetOpcode(),
-                  static_cast<u64>(buffer.base_address), static_cast<u32>(buffer.num_records),
-                  static_cast<u32>(buffer.stride), static_cast<u32>(buffer.data_format),
-                  static_cast<u32>(buffer.num_format), desc.is_written);
-        data_format = AmdGpu::DataFormat::FormatInvalid;
-    }
     const auto number_format =
-        u3_reserved_descriptor
-            ? AmdGpu::NumberFormat::Float
-        : is_inst_typed
-            ? AmdGpu::RemapNumberFormat(flags.inst_num_fmt.Value(), data_format)
-            : buffer.GetNumberFmt();
-    // This packed descriptor recovery is deliberately limited to U2's known weapon permutation.
-    const bool u2_invalid_packed_weapon_descriptor =
-        Common::Uncharted::IsUncharted2ExecutableSelected() && info.pgm_hash == 0x4dd98c91ULL &&
-        !is_inst_typed &&
-        ((data_format == AmdGpu::DataFormat::Format2_10_10_10 &&
-          number_format == AmdGpu::NumberFormat::Float) ||
-         (data_format == AmdGpu::DataFormat::Format10_11_11 &&
-          number_format != AmdGpu::NumberFormat::Float));
-    if (u2_invalid_packed_weapon_descriptor) {
-        LOG_ERROR(Render_Recompiler,
-                  "U2 ignored invalid packed weapon descriptor: shader={:#x}, buffer={}, "
-                  "pc={:#x}, opcode={}, address={:#x}, records={}, stride={}, "
-                  "data_format={}, number_format={}, written={}",
-                  info.pgm_hash, buffer_index, flags.pc.Value(), inst.GetOpcode(),
-                  static_cast<u64>(buffer.base_address), static_cast<u32>(buffer.num_records),
-                  static_cast<u32>(buffer.stride), static_cast<u32>(buffer.data_format),
-                  static_cast<u32>(buffer.num_format), desc.is_written);
-        data_format = AmdGpu::DataFormat::FormatInvalid;
+        is_inst_typed ? AmdGpu::RemapNumberFormat(flags.inst_num_fmt.Value(), data_format)
+                      : buffer.GetNumberFmt();
+    if (!AmdGpu::IsUsableBufferFormat(data_format, number_format)) {
+        LOG_WARNING(Render_Recompiler,
+                    "Null formatted buffer: shader={:#x}, buffer={}, data={}, number={}",
+                    info.pgm_hash, buffer_index, u32(data_format), u32(number_format));
+        if (IsBufferFormatLoad(inst)) {
+            inst.ReplaceUsesWithAndRemove(
+                ir.CompositeConstruct(ir.Imm32(0.f), ir.Imm32(0.f), ir.Imm32(0.f), ir.Imm32(0.f)));
+        } else {
+            inst.Invalidate();
+        }
+        return;
     }
-    const bool invalid_descriptor_recovery =
-        u2_invalid_packed_weapon_descriptor || u3_reserved_descriptor;
     const auto format_info = FormatInfo{
         .data_format = data_format,
         .num_format = number_format,
-        .swizzle = invalid_descriptor_recovery
-                       ? AmdGpu::IdentityMapping
-                   : is_inst_typed
+        .swizzle = is_inst_typed
                        ? AmdGpu::RemapSwizzle(flags.inst_data_fmt.Value(), AmdGpu::IdentityMapping)
                        : buffer.DstSelect(),
-        .num_conversion = invalid_descriptor_recovery
-                              ? AmdGpu::NumberConversion::None
-                          : is_inst_typed
+        .num_conversion = is_inst_typed
                               ? AmdGpu::MapNumberConversion(flags.inst_num_fmt.Value(),
                                                            flags.inst_data_fmt.Value())
                               : buffer.GetNumberConversion(),

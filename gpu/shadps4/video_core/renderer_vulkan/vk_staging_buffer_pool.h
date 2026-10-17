@@ -49,6 +49,14 @@ public:
     /// Releases idle memory.
     void TickFrame();
 
+    struct TrimResult {
+        u64 bytes = 0;
+        u64 buffers = 0;
+    };
+    /// GPU-thread transition boundary, after host copies and GPU work have completed.
+    /// Keeps current-frame allocations, held readbacks and a small warm upload reserve.
+    TrimResult TrimForTransition();
+
 private:
     struct Block {
         std::unique_ptr<VideoCore::StreamBuffer> buffer;

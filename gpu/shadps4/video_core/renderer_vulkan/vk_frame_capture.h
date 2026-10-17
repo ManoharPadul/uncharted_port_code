@@ -42,7 +42,8 @@ public:
     static void Dispatch(u64 cs_hash, u32 x, u32 y, u32 z);
     static void Sampled(const VideoCore::ImageInfo& info, bool storage);
     /// Contents of a bound buffer (first 1 KiB), kept for small passes and a pass's first draw.
-    static void Buffer(u64 stage_hash, u32 slot, VAddr address, const void* data, u64 size);
+    static void Buffer(u64 stage_hash, u32 slot, VAddr address, const void* data, u64 size,
+                        bool bound_copy = false);
     static void Note(const char* text);
 
 private:

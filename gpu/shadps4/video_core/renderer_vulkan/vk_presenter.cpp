@@ -517,7 +517,9 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     // the post process pass still sRGB encoded and has to be decoded there instead.
     pp_settings.srgb_input =
         attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb;
-    pp_pass.Render(cmdbuf, image_view, image_size, *frame, pp_settings);
+    auto frame_pp_settings = pp_settings;
+    frame_pp_settings.gamma = game_gamma.load(std::memory_order_relaxed);
+    pp_pass.Render(cmdbuf, image_view, image_size, *frame, frame_pp_settings);
 
     // bbport: frame generation: the frames between the previous frame and this one.
     frame->generated_count = 0;
@@ -555,7 +557,9 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
             const auto scaled = fsr_pass.Render(cmdbuf, source, hudless_size,
                                                 {frame->width, frame->height}, fsr_settings,
                                                 frame->is_hdr);
-            pp_pass.Render(cmdbuf, scaled, hudless_size, hudless_frame, pp_settings);
+            auto hudless_pp_settings = pp_settings;
+            hudless_pp_settings.gamma = game_gamma.load(std::memory_order_relaxed);
+            pp_pass.Render(cmdbuf, scaled, hudless_size, hudless_frame, hudless_pp_settings);
             hudless = hudless_frame.image;
             hudless_view = hudless_frame.image_view;
         }

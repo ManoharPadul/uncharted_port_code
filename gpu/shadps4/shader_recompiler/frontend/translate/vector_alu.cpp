@@ -184,7 +184,7 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     case Opcode::V_RSQ_CLAMP_F32:
         return V_RSQ_CLAMP_F32(inst);
     case Opcode::V_RSQ_LEGACY_F32:
-        return V_RSQ_F32(inst);
+        return V_RSQ_LEGACY_F32(inst);
     case Opcode::V_RSQ_F32:
         return V_RSQ_F32(inst);
     case Opcode::V_SQRT_F32:
@@ -1101,6 +1101,16 @@ void Translator::V_RCP_LEGACY_F32(const GcnInst& inst) {
 void Translator::V_RCP_F64(const GcnInst& inst) {
     const IR::F64 src0{GetSrc64<IR::F64>(inst.src[0])};
     SetDst64(inst.dst[0], ir.FPRecip(src0));
+}
+
+void Translator::V_RSQ_LEGACY_F32(const GcnInst& inst) {
+    // Match the reference's dedicated legacy operation without its broader opt-in math switch.
+    const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
+    const IR::F32 result{ir.FPRecipSqrt(src0)};
+    const IR::F32 clamped{ir.FPClamp(result, ir.Imm32(-3.402823466e38f),
+                                   ir.Imm32(3.402823466e38f))};
+    const IR::F32 zero{ir.Imm32(0.0f)};
+    SetDst(inst.dst[0], IR::F32{ir.Select(ir.FPEqual(src0, zero), zero, clamped)});
 }
 
 void Translator::V_RSQ_F32(const GcnInst& inst) {

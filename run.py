@@ -87,6 +87,20 @@ def executable_name(value):
     return EXECUTABLES.get(value.lower(), value) if value else EXECUTABLES['u1']
 
 
+def save_game_id(requested, executable):
+    key = str(requested or '').lower()
+    if key in ('u1', 'u2', 'u3'):
+        return key
+    name = Path(str(executable)).name.lower()
+    if name == 'big2-ps4_shipping.elf':
+        return 'u2'
+    if name == 'big3-ps4_shipping.elf':
+        return 'u3'
+    if name == 'eboot.bin':
+        return 'u1'
+    return 'unknown'
+
+
 def guest_executable_path(value):
     """Return the PS4 guest path used to scope Uncharted-specific renderer workarounds."""
     name = str(value).replace('\\', '/').rsplit('/', 1)[-1]
@@ -156,11 +170,16 @@ def main():
     exe = executable_name(requested_exe)
     if requested_exe.lower() == 'u3' and not (game / exe).is_file():
         exe = 'eboot.bin'  # standalone U3 dumps contain only the title eboot
+    initial_save_game_id = save_game_id(requested_exe, exe)
+    first_executable = True
     user_dir = Path(env.get('BB_USER_DIR', data / 'user')).resolve()
     user_dir.mkdir(parents=True, exist_ok=True)
     # GPU caches (shaders, pipelines) beside the saves; read before main(), so set here.
     env.setdefault('BB_GPU_USER_DIR', str(user_dir))
     env.setdefault('BB_VBLANK_HZ', '60')
+    # Match the PS4 guest-thread MXCSR used by the Linux fork. An explicit value
+    # (including 0 to disable the override) remains respected.
+    env.setdefault('BB_GUEST_MXCSR', '9fc0')
     loadexec = out_root / 'loadexec.txt'
     env['BB_LOADEXEC_FILE'] = str(loadexec)
     guest_argv = None
@@ -169,6 +188,15 @@ def main():
             fail(f'No {exe} in {game}.')
         out = out_root / Path(exe).stem.split('-')[0]
         prepare(game, exe, out)
+        # Existing preparation metadata: no extra hashing or per-frame work.
+        try:
+            provenance=json.loads((out/'analysis.json').read_text(encoding='utf-8'))
+            metadata=provenance.get('sfo',{})
+            print(f'Guest build: executable={exe}, title={metadata.get("TITLE_ID", "unknown")}, '
+                  f'app_version={metadata.get("APP_VER", "unknown")}, '
+                  f'sha256={provenance.get("source_sha256", "unknown")}')
+        except (OSError, ValueError, AttributeError):
+            print(f'Guest build: executable={exe}, preparation metadata unavailable')
         run_script('content_profile.py', game, '--out', out, '--sku', env.get('BB_CONTENT_SKU', 'full'))
         try:
             profile = json.loads((out / 'content-profile.json').read_text(encoding='utf-8'))
@@ -177,6 +205,8 @@ def main():
         title_id = (env.get('UNCHARTED_TITLE_ID') or env.get('BB_TITLE_ID') or
                     profile.get('title_id') or '')
         guest_executable = guest_executable_path(exe)
+        env['BB_SAVE_GAME_ID'] = initial_save_game_id if first_executable else save_game_id('', exe)
+        first_executable = False
         print(f'Uncharted fix profile: {renderer_game_profile(exe, title_id)} '
               f'(title {title_id or "unknown"}, executable {guest_executable or "unknown"})')
         if title_id:

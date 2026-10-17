@@ -22,8 +22,16 @@ Id EmitQuadBroadcast(EmitContext& ctx, Id value, Id index) {
     return ctx.OpGroupNonUniformQuadBroadcast(ctx.U32[1], SubgroupScope(ctx), value, index);
 }
 
-Id EmitReadFirstLane(EmitContext& ctx, Id value) {
-    return ctx.OpGroupNonUniformBroadcastFirst(ctx.U32[1], SubgroupScope(ctx), value);
+Id EmitReadFirstLane(EmitContext& ctx, Id value, Id exec) {
+    // Reference: bc160201983/Uncharted-The-Nathan-Drake-Collection-PC-port, 2ed0d8f.
+    // A Vulkan invocation can be active while its emulated AMD EXEC bit is clear.
+    // Select the first EXEC-enabled lane, not the first active Vulkan invocation.
+    const Id mask = ctx.OpGroupNonUniformBallot(ctx.U32[4], SubgroupScope(ctx), exec);
+    const Id first = ctx.OpGroupNonUniformBallotFindLSB(ctx.U32[1], SubgroupScope(ctx), mask);
+    const Id nonzero = ctx.OpINotEqual(ctx.U1[4], mask, ctx.ConstU32(0U, 0U, 0U, 0U));
+    const Id any = ctx.OpAny(ctx.U1[1], nonzero);
+    const Id lane = ctx.OpSelect(ctx.U32[1], any, first, ctx.u32_zero_value);
+    return ctx.OpGroupNonUniformShuffle(ctx.U32[1], SubgroupScope(ctx), value, lane);
 }
 
 Id EmitShuffle(EmitContext& ctx, Id value, Id index) {

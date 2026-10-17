@@ -468,6 +468,18 @@ void VideoOutDriver::Flip(const Request& req) {
                         BbStats::tick_wait_ns.exchange(0) / (window * 1e7),
                         frames ? double(BbStats::reduced_draws.exchange(0)) / frames : 0.0,
                         frames ? double(BbStats::scene_draws.exchange(0)) / frames : 0.0);
+            std::printf("Material copies: CPU/deferred %.1f/frame, ordered %.1f/frame, "
+                        "fallback %.1f/frame, wall %.3f ms/frame\n",
+                        frames ? double(BbStats::material_deferred_copies.exchange(0)) / frames : 0.0,
+                        frames ? double(BbStats::material_ordered_copies.exchange(0)) / frames : 0.0,
+                        frames ? double(BbStats::material_fallback_copies.exchange(0)) / frames : 0.0,
+                        frames ? double(BbStats::material_copy_ns.exchange(0)) / (frames * 1e6) : 0.0);
+            std::printf("Resource binding: buffers %.3f ms/frame, textures %.3f ms/frame; "
+                        "mapping checks %.3f ms/frame (%.1f/frame, overlaps other timings)\n",
+                        frames ? double(BbStats::bind_buffers_ns.exchange(0)) / (frames * 1e6) : 0.0,
+                        frames ? double(BbStats::bind_textures_ns.exchange(0)) / (frames * 1e6) : 0.0,
+                        frames ? double(BbStats::mapping_clamp_ns.exchange(0)) / (frames * 1e6) : 0.0,
+                        frames ? double(BbStats::mapping_clamp_calls.exchange(0)) / frames : 0.0);
             // Frame pacing: spread of the guest flip intervals (judder that the mean hides).
             if (intervals.size() > 2) {
                 std::vector<double> sorted = intervals;
@@ -654,21 +666,6 @@ bool MovieActive(std::chrono::steady_clock::time_point now) {
     const s64 last = movie_frame_ns.load(std::memory_order_relaxed);
     return last && now.time_since_epoch().count() - last < 300'000'000;
 }
-
-// Advance a cadence without carrying missed slots forward. If rendering or presentation stalls,
-// the next frame uses the first future slot instead of presenting queued frames back-to-back.
-void AdvancePresentDeadline(std::chrono::steady_clock::time_point& deadline,
-                            std::chrono::steady_clock::time_point now,
-                            std::chrono::steady_clock::duration period) {
-    if (period <= std::chrono::steady_clock::duration::zero()) {
-        return;
-    }
-    deadline += period;
-    if (deadline <= now) {
-        const auto missed_periods = (now - deadline) / period + 1;
-        deadline += period * missed_periods;
-    }
-}
 } // namespace
 
 void NoteMovieFrame() {
@@ -738,11 +735,14 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                 timer.End();
                 continue;
             }
-            AdvancePresentDeadline(next_movie_vblank, now, movie_period);
+            next_movie_vblank = std::max(next_movie_vblank + movie_period, now - movie_period);
         }
         const bool flip_slot = movie || !frame_limit || now >= next_flip;
         if (flip_slot && vblank_status.count % (main_port.flip_rate + 1) == 0) {
             const auto request = receive_request();
+            if (request && frame_limit) {
+                next_flip = std::max(next_flip + frame_period, now - frame_period);
+            }
             if (!request) {
                 if (timer.GetTotalWait().count() < 0) { // Dont draw too fast
                     if (!main_port.is_open) {
@@ -753,10 +753,6 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                 }
             } else {
                 Flip(request);
-                if (frame_limit) {
-                    AdvancePresentDeadline(next_flip, std::chrono::steady_clock::now(),
-                                           frame_period);
-                }
                 FRAME_END;
             }
         }
@@ -806,8 +802,8 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             const auto now = std::chrono::steady_clock::now();
             const auto request = receive_request();
             if (request) {
+                next_flip = std::max(next_flip + frame_period, now - frame_period);
                 Flip(request);
-                AdvancePresentDeadline(next_flip, std::chrono::steady_clock::now(), frame_period);
                 FRAME_END;
             }
         }

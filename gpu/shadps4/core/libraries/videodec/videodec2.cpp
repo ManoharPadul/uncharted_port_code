@@ -4,15 +4,32 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
+#include "common/uncharted_title.h"
+#include "core/memory.h"
 #include "core/libraries/libs.h"
 #include "core/libraries/videodec/videodec2.h"
 #include "core/libraries/videodec/videodec2_impl.h"
 #include "core/libraries/videodec/videodec_error.h"
 #include "core/libraries/videoout/driver.h"
+#include "video_core/renderer_vulkan/vk_rasterizer.h"
 
 namespace Libraries::Videodec2 {
 
 static constexpr u64 kMinimumMemorySize = 16_MB; ///> Fake minimum memory size for querying
+
+static void EndMovieSession(VdecDecoder& decoder, const char* reason) {
+    decoder.movie_session.End([reason] {
+        // Opt-in until the cinematic-skip reproduction confirms this boundary is sufficient.
+        const auto enabled = Common::Uncharted::EnvironmentValue(
+            "UNCHARTED_MOVIE_END_HANDOFF", "BB_MOVIE_END_HANDOFF");
+        if (enabled != "1") {
+            return;
+        }
+        if (auto* rasterizer = Core::Memory::Instance()->GetRasterizer()) {
+            rasterizer->RequestMovieEndHandoff(reason);
+        }
+    });
+}
 
 static u64 ComputeFrameSizeBytes(s32 width, s32 height) {
     if (width <= 0 || height <= 0) {
@@ -166,6 +183,11 @@ s32 PS4_SYSV_ABI sceVideodec2CreateDecoder(const OrbisVideodec2DecoderConfigInfo
         return ORBIS_VIDEODEC2_ERROR_STRUCT_SIZE;
     }
 
+    // Decoder construction is an explicit movie-start boundary. Do not infer one
+    // from every frame decode or from an arbitrary guest asset open.
+    if (auto* rasterizer = Core::Memory::Instance()->GetRasterizer()) {
+        rasterizer->RequestTransitionCleanup("cinematic decoder start");
+    }
     *decoder = new VdecDecoder(*decoder_cfg_info, *decoder_mem_info);
     return ORBIS_OK;
 }
@@ -178,6 +200,7 @@ s32 PS4_SYSV_ABI sceVideodec2DeleteDecoder(OrbisVideodec2Decoder decoder) {
         return ORBIS_VIDEODEC2_ERROR_DECODER_INSTANCE;
     }
 
+    EndMovieSession(*decoder, "decoder delete");
     delete decoder;
     return ORBIS_OK;
 }
@@ -203,7 +226,9 @@ s32 PS4_SYSV_ABI sceVideodec2Decode(OrbisVideodec2Decoder decoder,
     }
 
     Libraries::VideoOut::NoteMovieFrame();
-    return decoder->Decode(*input_data, *frame_buffer, *output_info);
+    const s32 result = decoder->Decode(*input_data, *frame_buffer, *output_info);
+    decoder->movie_session.NotePicture(result == ORBIS_OK && output_info->is_valid);
+    return result;
 }
 
 s32 PS4_SYSV_ABI sceVideodec2Flush(OrbisVideodec2Decoder decoder,
@@ -225,7 +250,9 @@ s32 PS4_SYSV_ABI sceVideodec2Flush(OrbisVideodec2Decoder decoder,
         return ORBIS_VIDEODEC2_ERROR_STRUCT_SIZE;
     }
 
-    return decoder->Flush(*frame_buffer, *output_info);
+    const s32 result = decoder->Flush(*frame_buffer, *output_info);
+    decoder->movie_session.NotePicture(result == ORBIS_OK && output_info->is_valid);
+    return result;
 }
 
 s32 PS4_SYSV_ABI sceVideodec2Reset(OrbisVideodec2Decoder decoder) {
@@ -236,6 +263,7 @@ s32 PS4_SYSV_ABI sceVideodec2Reset(OrbisVideodec2Decoder decoder) {
         return ORBIS_VIDEODEC2_ERROR_DECODER_INSTANCE;
     }
 
+    EndMovieSession(*decoder, "decoder reset");
     return decoder->Reset();
 }
 

@@ -2,7 +2,7 @@
  * builder functions are imports, but games may also build chunks inline), and
  * run synchronously at submission: decoding a batch takes well under a
  * millisecond, so waiting always finds it complete. ATRAC9 is decoded by
- * LibAtrac9 (MIT, third_party/LibAtrac9). MP3/AAC instances stop explicitly. */
+ * LibAtrac9 (MIT, third_party/LibAtrac9). MP3 uses the already linked FFmpeg decoder. */
 #define _GNU_SOURCE
 #include "runtime.h"
 #include <stdio.h>
@@ -10,6 +10,9 @@
 #include <string.h>
 #include <pthread.h>
 #include "third_party/LibAtrac9/C/src/libatrac9.h"
+#include <libavcodec/avcodec.h>
+#include <libavutil/channel_layout.h>
+#include <libswresample/swresample.h>
 
 #define ERR_INVALID_CONTEXT ((int32_t)0x80930002)
 #define ERR_INVALID_INSTANCE ((int32_t)0x80930003)
@@ -51,6 +54,17 @@ typedef struct { int32_t input_consumed, output_written; uint64_t total_decoded_
 typedef struct { uint32_t channels, channel_mask, sample_rate, encoding, bitrate, reserved; } SidebandFormat;
 typedef struct { uint32_t total_samples; uint16_t skip_samples, skipped_samples; } SidebandGapless;
 typedef struct { uint32_t super_frame_size, frames_in_super_frame, next_frame_size, frame_samples; } At9Info;
+typedef struct {
+    uint32_t header;
+    uint8_t has_crc, channel_mode, mode_extension, copyright, original, emphasis;
+    uint16_t reserved[3];
+} Mp3Info;
+_Static_assert(sizeof(Mp3Info)==16,"Ajm MP3 codec info ABI");
+typedef struct {
+    uint64_t frame_size;
+    uint32_t num_channels, samples_per_channel, bitrate, sample_rate, encoder_delay, num_frames, total_samples, ofl_type;
+} Mp3Frame;
+static ABI int32_t mp3_parse_frame(const uint8_t *, uint32_t, int, Mp3Frame *);
 typedef struct { int error_code; const void *job_address; uint32_t command_offset; const void *job_return_address; } BatchError;
 _Static_assert(sizeof(ChunkBuffer)==16,"Ajm buffer chunk");
 _Static_assert(sizeof(SidebandFormat)==24 && sizeof(SidebandGapless)==8 && sizeof(SidebandStream)==16,"Ajm sideband layout");
@@ -65,6 +79,12 @@ typedef struct {
     uint32_t superframe_remain, frames;
     SidebandGapless gapless_init, gapless;
     uint64_t total_samples;
+    AVCodecContext *mp3_context;
+    AVFrame *mp3_frame;
+    AVPacket *mp3_packet;
+    SwrContext *mp3_converter;
+    int mp3_source_format, mp3_rate, mp3_channels;
+    uint32_t mp3_header, mp3_bitrate;
 } Instance;
 typedef struct { int used, registered[24]; Instance instances[MAX_INSTANCES+1]; } Context;
 typedef struct { int used, context, canceled; } Batch;
@@ -147,6 +167,27 @@ static ABI void *job_inline(void *buffer, const void *data, uint64_t size, const
 }
 
 /* ---- ATRAC9 decoding ---- */
+static void mp3_release(Instance *in) {
+    swr_free(&in->mp3_converter);
+    av_packet_free(&in->mp3_packet);
+    av_frame_free(&in->mp3_frame);
+    avcodec_free_context(&in->mp3_context);
+    in->initialized=0;
+}
+static int mp3_reset(Instance *in) {
+    mp3_release(in);
+    const AVCodec *codec=avcodec_find_decoder(AV_CODEC_ID_MP3);
+    if (!codec) return -1;
+    in->mp3_context=avcodec_alloc_context3(codec);
+    in->mp3_frame=av_frame_alloc();
+    in->mp3_packet=av_packet_alloc();
+    if (!in->mp3_context || !in->mp3_frame || !in->mp3_packet) { mp3_release(in); return -1; }
+    in->mp3_context->thread_count=1; /* Audio-only work; no extra rendering/worker threads. */
+    if (avcodec_open2(in->mp3_context,codec,NULL)<0) { mp3_release(in); return -1; }
+    in->initialized=1;
+    in->frames=0;
+    return 0;
+}
 static void at9_reset(Instance *in) {
     if (in->handle) Atrac9ReleaseHandle(in->handle);
     in->handle=Atrac9GetHandle();
@@ -185,6 +226,79 @@ static void output_write(Output *o, const unsigned char *data, uint64_t size) {
         data+=n; size-=n; o->offset+=(uint32_t)n;
         if (o->offset==c->size) { ++o->current; o->offset=0; }
     }
+}
+/* Decode one complete MP3 frame. Input is copied to a padded AVPacket; guest input
+ * remains unconsumed on partial input or insufficient output, so the game can retry. */
+static uint32_t mp3_decode_frame(Instance *in, const unsigned char **input, uint64_t *size,
+                                 Output *out, uint32_t *written, int32_t *internal) {
+    if (*size<4) return RESULT_PARTIAL_INPUT;
+    Mp3Frame header={0};
+    if (mp3_parse_frame(*input,(uint32_t)(*size>UINT32_MAX ? UINT32_MAX : *size),
+                         !(in->codec_flags&1),&header)) return RESULT_CODEC_ERROR;
+    if (header.frame_size>*size) return RESULT_PARTIAL_INPUT;
+    if (header.total_samples || header.encoder_delay) {
+        in->gapless_init=(SidebandGapless){header.total_samples,(uint16_t)header.encoder_delay,0};
+        gapless_reset(in);
+    }
+    in->info.channels=(int)header.num_channels;
+    in->info.samplingRate=(int)header.sample_rate;
+    in->info.frameSamples=(int)header.samples_per_channel;
+    in->info.framesInSuperframe=1;
+    in->info.superframeSize=(int)header.frame_size;
+    in->mp3_bitrate=header.bitrate;
+    in->mp3_header=(uint32_t)(*input)[0]<<24 | (uint32_t)(*input)[1]<<16 |
+                   (uint32_t)(*input)[2]<<8 | (*input)[3];
+    if (!gapless_end(in) && output_room(out)<next_frame_bytes(in)) return RESULT_NOT_ENOUGH_ROOM;
+    AVPacket *packet=in->mp3_packet;
+    av_packet_unref(packet);
+    int error=av_new_packet(packet,(int)header.frame_size);
+    if (error<0) { *internal=error; return RESULT_CODEC_ERROR; }
+    memcpy(packet->data,*input,(size_t)header.frame_size);
+    error=avcodec_send_packet(in->mp3_context,packet);
+    av_packet_unref(packet);
+    if (error<0) { *internal=error; return RESULT_CODEC_ERROR; }
+    *input+=header.frame_size; *size-=header.frame_size;
+    AVFrame *frame=in->mp3_frame;
+    av_frame_unref(frame);
+    error=avcodec_receive_frame(in->mp3_context,frame);
+    if (error==AVERROR(EAGAIN)) return 0;
+    if (error<0) { *internal=error; return RESULT_CODEC_ERROR; }
+    const int channels=frame->ch_layout.nb_channels;
+    if (channels<1 || channels>2 || frame->nb_samples<0 || frame->nb_samples>1152)
+        return RESULT_CODEC_ERROR;
+    const enum AVSampleFormat format=in->format==FORMAT_S16 ? AV_SAMPLE_FMT_S16 :
+                                    in->format==FORMAT_S32 ? AV_SAMPLE_FMT_S32 : AV_SAMPLE_FMT_FLT;
+    if (!in->mp3_converter || in->mp3_source_format!=frame->format ||
+        in->mp3_rate!=frame->sample_rate || in->mp3_channels!=channels) {
+        swr_free(&in->mp3_converter);
+        error=swr_alloc_set_opts2(&in->mp3_converter,&frame->ch_layout,format,frame->sample_rate,
+                                  &frame->ch_layout,(enum AVSampleFormat)frame->format,
+                                  frame->sample_rate,0,NULL);
+        if (error<0 || (error=swr_init(in->mp3_converter))<0) {
+            *internal=error; swr_free(&in->mp3_converter); return RESULT_CODEC_ERROR;
+        }
+        in->mp3_source_format=frame->format; in->mp3_rate=frame->sample_rate;
+        in->mp3_channels=channels;
+    }
+    unsigned char pcm[1152*2*4];
+    uint8_t *destination=pcm;
+    const int count=swr_convert(in->mp3_converter,&destination,1152,
+                                (const uint8_t **)frame->extended_data,frame->nb_samples);
+    if (count<0) { *internal=count; return RESULT_CODEC_ERROR; }
+    in->info.channels=channels; in->info.samplingRate=frame->sample_rate;
+    const uint32_t skip=in->gapless.skip_samples<(uint32_t)count ? in->gapless.skip_samples : (uint32_t)count;
+    in->gapless.skip_samples-=(uint16_t)skip;
+    uint32_t samples=(uint32_t)count-skip;
+    if (in->gapless_init.total_samples && samples>in->gapless.total_samples) samples=in->gapless.total_samples;
+    const unsigned bytes=(unsigned)pcm_size(in->format);
+    if (output_room(out)<(uint64_t)samples*(unsigned)channels*bytes) return RESULT_NOT_ENOUGH_ROOM;
+    /* MP3 bit 8 is VLC rewind, not ATRAC9's non-interleaved flag. */
+    output_write(out,pcm+(size_t)skip*channels*bytes,(uint64_t)samples*channels*bytes);
+    in->gapless.skipped_samples+=(uint16_t)((uint32_t)count-samples);
+    if (in->gapless_init.total_samples) in->gapless.total_samples-=samples;
+    *written=samples;
+    ++frames_decoded;
+    return 0;
 }
 /* One frame; returns result flags. */
 static uint32_t at9_frame(Instance *in, const unsigned char **input, uint64_t *input_size, Output *out,
@@ -292,7 +406,11 @@ static void run_job(Context *ctx, uint32_t id, Job *job) {
     uint32_t flags_result=0;
     const unsigned char *control=job->input_control.size ? job->input_control.address : NULL;
     const unsigned char *control_end=control ? control+job->input_control.size : NULL;
-    if (CONTROL_RESET(f)) { in->total_samples=0; gapless_reset(in); if (in->initialized) at9_reset(in); }
+    if (CONTROL_RESET(f)) {
+        in->total_samples=0; gapless_reset(in);
+        if (in->codec==0) { if (mp3_reset(in)) flags_result|=RESULT_CODEC_ERROR; }
+        else if (in->initialized) at9_reset(in);
+    }
     if (control && SIDEBAND_FORMAT(f) && control+24<=control_end) control+=24; /* output format fixed per instance */
     if (control && SIDEBAND_GAPLESS(f) && control+8<=control_end) {
         SidebandGapless g; memcpy(&g,control,8); control+=8;
@@ -312,7 +430,9 @@ static void run_job(Context *ctx, uint32_t id, Job *job) {
         }
     }
     if (control && CONTROL_RESAMPLE(f) && control+8<=control_end) control+=8;
-    if (control && CONTROL_INITIALIZE(f) && control+8<=control_end) { memcpy(in->config,control,4); at9_reset(in); }
+    if (control && CONTROL_INITIALIZE(f) && control+8<=control_end && in->codec==1) {
+        memcpy(in->config,control,4); at9_reset(in);
+    }
     uint64_t in_size=0;
     for (int i=0;i<job->input_count;++i) in_size+=job->inputs[i].size;
     unsigned char *joined=NULL;
@@ -320,6 +440,7 @@ static void run_job(Context *ctx, uint32_t id, Job *job) {
     if (job->input_count==1) input=job->inputs[0].address;
     else if (job->input_count>1) {
         joined=malloc(in_size ? in_size : 1);
+        if (!joined) { if (result) result->result=(int32_t)RESULT_CODEC_ERROR; return; }
         uint64_t at=0;
         for (int i=0;i<job->input_count;++i) { memcpy(joined+at,job->inputs[i].address,job->inputs[i].size); at+=job->inputs[i].size; }
         input=joined;
@@ -329,25 +450,29 @@ static void run_job(Context *ctx, uint32_t id, Job *job) {
     uint32_t frames=0;
     int32_t internal=0;
     if (in_size) for (;;) {
+        if (in->codec==0 && frames && !in_size) break;
         if (in->gapless_loop && gapless_end(in)) { gapless_reset(in); in->total_samples=0; }
         /* The stream's last sample is out: the job is done, without asking for more input.
            Uncharted decodes each sound effect to its end in one go and dropped every effect
            whose last job reported partial input (engine noise, gunfire, menu clicks). */
         if (gapless_end(in) && frames) break;
-        if ((in->codec_flags & 1) && in_size>=4 && !memcmp(input,"RIFF",4)) { parse_riff(in,&input,&in_size); in->total_samples=0; }
+        if (in->codec==1 && (in->codec_flags & 1) && in_size>=4 && !memcmp(input,"RIFF",4)) { parse_riff(in,&input,&in_size); in->total_samples=0; }
         if (!in->initialized) { flags_result|=RESULT_NOT_INITIALIZED; break; }
         /* A full output after decoded frames ends the job normally (as on the PS4, and in
            shadPS4's Ajm): the error is only for an output too small for the first frame.
            Uncharted's sound engine drops voices on it: engine noise and gunfire went silent. */
-        if (!gapless_end(in) && output_room(&out)<next_frame_bytes(in)) {
+        if (in->codec==1 && !gapless_end(in) && output_room(&out)<next_frame_bytes(in)) {
             if (frames) break;
             flags_result|=RESULT_NOT_ENOUGH_ROOM;
         }
-        if (in_size<in->superframe_remain) flags_result|=RESULT_PARTIAL_INPUT;
+        if (in->codec==1 && in_size<in->superframe_remain) flags_result|=RESULT_PARTIAL_INPUT;
         if (flags_result) break;
         uint32_t written=0;
-        uint32_t r=at9_frame(in,&input,&in_size,&out,&written,&internal);
-        in->total_samples+=written; ++frames;
+        uint32_t r=in->codec==0 ? mp3_decode_frame(in,&input,&in_size,&out,&written,&internal) :
+                                 at9_frame(in,&input,&in_size,&out,&written,&internal);
+        if (in->codec==0 && r==RESULT_NOT_ENOUGH_ROOM && frames) break;
+        in->total_samples+=written;
+        if (in->codec==1 || !r) ++frames;
         if (r) { flags_result|=r; break; }
         if (!RUN_MULTIPLE_FRAMES(f)) break;
     }
@@ -365,7 +490,8 @@ static void run_job(Context *ctx, uint32_t id, Job *job) {
     if (side && SIDEBAND_FORMAT(f) && side+24<=side_end) {
         SidebandFormat s={(uint32_t)in->info.channels,channel_mask(in->info.channels),(uint32_t)in->info.samplingRate,
                           (uint32_t)in->format,0,0};
-        if (in->info.framesInSuperframe && in->info.frameSamples)
+        if (in->codec==0) s.bitrate=in->mp3_bitrate;
+        else if (in->info.framesInSuperframe && in->info.frameSamples)
             s.bitrate=(uint32_t)((uint64_t)in->info.samplingRate*(uint64_t)in->info.superframeSize*8/
                                  ((uint64_t)in->info.framesInSuperframe*(uint64_t)in->info.frameSamples));
         memcpy(side,&s,24); side+=24;
@@ -373,8 +499,15 @@ static void run_job(Context *ctx, uint32_t id, Job *job) {
     if (side && SIDEBAND_GAPLESS(f) && side+8<=side_end) { memcpy(side,&in->gapless,8); side+=8; }
     if (side && RUN_MULTIPLE_FRAMES(f) && side+8<=side_end) { uint32_t m[2]={frames,0}; memcpy(side,m,8); side+=8; }
     if (side && RUN_CODEC_INFO(f) && side+16<=side_end) {
-        At9Info info={(uint32_t)in->info.superframeSize,(uint32_t)in->info.framesInSuperframe,in->superframe_remain,(uint32_t)in->info.frameSamples};
-        memcpy(side,&info,16);
+        if (in->codec==0) {
+            uint32_t h=in->mp3_header;
+            Mp3Info info={__builtin_bswap32(h),((h>>16)&1)==0,(h>>6)&3,(h>>4)&3,
+                          (h>>3)&1,(h>>2)&1,h&3,{0,0,0}};
+            memcpy(side,&info,sizeof(info));
+        } else {
+            At9Info info={(uint32_t)in->info.superframeSize,(uint32_t)in->info.framesInSuperframe,in->superframe_remain,(uint32_t)in->info.frameSamples};
+            memcpy(side,&info,16);
+        }
     }
 }
 
@@ -387,7 +520,7 @@ static ABI int32_t ajm_initialize(int64_t reserved, uint32_t *out) {
         contexts[i]=calloc(1,sizeof(Context));
         pthread_mutex_unlock(&lock);
         if (!contexts[i]) return ERR_OUT_OF_RESOURCES;
-        *out=i; puts("Runtime: Ajm context initialized (ATRAC9 via LibAtrac9)");
+        *out=i; puts("Runtime: Ajm context initialized (ATRAC9 via LibAtrac9; MP3 via FFmpeg)");
         return 0;
     }
     pthread_mutex_unlock(&lock);
@@ -397,7 +530,10 @@ static ABI int32_t ajm_finalize(uint32_t id) {
     pthread_mutex_lock(&lock);
     Context *c=context(id);
     if (!c) { pthread_mutex_unlock(&lock); return ERR_INVALID_CONTEXT; }
-    for (int i=0;i<=MAX_INSTANCES;++i) if (c->instances[i].handle) Atrac9ReleaseHandle(c->instances[i].handle);
+    for (int i=0;i<=MAX_INSTANCES;++i) {
+        if (c->instances[i].handle) Atrac9ReleaseHandle(c->instances[i].handle);
+        if (c->instances[i].codec==0) mp3_release(&c->instances[i]);
+    }
     free(c); contexts[id]=NULL;
     pthread_mutex_unlock(&lock);
     return 0;
@@ -422,7 +558,7 @@ static ABI int32_t ajm_module_unregister(uint32_t id, uint32_t codec) {
 static ABI int32_t ajm_instance_create(uint32_t id, uint32_t codec, uint64_t flags, uint32_t *out) {
     if (!out || codec>=24) return ERR_INVALID_PARAMETER;
     if (!(flags & 7)) return ERR_WRONG_REVISION;
-    if (codec!=1) { fprintf(stderr,"STOP: Ajm codec %u (0=MP3, 2=AAC) is not implemented\n",codec); exit(21); }
+    if (codec!=0 && codec!=1) return ERR_INVALID_PARAMETER; /* unsupported codec, never kill the process */
     if (ajm_trace()) printf("Audio trace: Ajm instance create codec %u flags %#llx\n",codec,(unsigned long long)flags);
     pthread_mutex_lock(&lock);
     Context *c=context(id);
@@ -433,6 +569,7 @@ static ABI int32_t ajm_instance_create(uint32_t id, uint32_t codec, uint64_t fla
         in->used=1; in->codec=(int)codec; in->channels_hint=(int)((flags>>3)&15); in->format=(int)((flags>>7)&7);
         in->gapless_loop=(int)((flags>>10)&1); in->codec_flags=(uint32_t)(flags>>32);
         if (in->format>FORMAT_FLOAT) { in->used=0; r=ERR_INVALID_PARAMETER; break; }
+        if (codec==0 && mp3_reset(in)) { in->used=0; r=ERR_OUT_OF_RESOURCES; break; }
         *out=i|(codec<<14); r=0; break;
     }
     pthread_mutex_unlock(&lock);
@@ -443,7 +580,11 @@ static ABI int32_t ajm_instance_destroy(uint32_t id, uint32_t instance) {
     Context *c=context(id);
     Instance *in=c ? &c->instances[instance & MAX_INSTANCES] : NULL;
     int32_t r=!c ? ERR_INVALID_CONTEXT : !(instance & MAX_INSTANCES) || !in->used ? ERR_INVALID_INSTANCE : 0;
-    if (!r) { if (in->handle) Atrac9ReleaseHandle(in->handle); memset(in,0,sizeof(*in)); }
+    if (!r) {
+        if (in->handle) Atrac9ReleaseHandle(in->handle);
+        if (in->codec==0) mp3_release(in);
+        memset(in,0,sizeof(*in));
+    }
     pthread_mutex_unlock(&lock);
     return r;
 }
@@ -495,13 +636,9 @@ static ABI int32_t ajm_error_dump(void) { return 0; }
 static ABI int32_t ajm_memory_register(uint32_t id, void *p, uint64_t pages) { (void)p; (void)pages; return context(id) ? 0 : ERR_INVALID_CONTEXT; }
 
 /* ---- MP3 frame header parsing (tables as in the AJM library) ---- */
-typedef struct {
-    uint64_t frame_size;
-    uint32_t num_channels, samples_per_channel, bitrate, sample_rate, encoder_delay, num_frames, total_samples, ofl_type;
-} Mp3Frame;
 static const int32_t mp3_rates[4][4]={{11025,12000,8000,0},{0,0,0,0},{22050,24000,16000,0},{44100,48000,32000,0}};
 static const int32_t mp3_kbps[4][16]={
-    {0,8,16,24,32,40,48,56,64,0,0,0,0,0,0,0}, {0},
+    {0,8,16,24,32,40,48,56,64,80,96,112,128,144,160,0}, {0},
     {0,8,16,24,32,40,48,56,64,80,96,112,128,144,160,0},
     {0,32,40,48,56,64,80,96,112,128,160,192,224,256,320,0}};
 static uint32_t read_bits(const uint8_t *data, size_t *offset, unsigned count) {
@@ -514,7 +651,7 @@ static uint32_t read_bits(const uint8_t *data, size_t *offset, unsigned count) {
 static ABI int32_t mp3_parse_frame(const uint8_t *data, uint32_t size, int parse_ofl, Mp3Frame *frame) {
     if (!data || size<4 || !frame) return ERR_INVALID_PARAMETER;
     uint32_t h=(uint32_t)data[0]<<24 | (uint32_t)data[1]<<16 | (uint32_t)data[2]<<8 | data[3];
-    if ((h>>21)!=0x7ff) return ERR_INVALID_PARAMETER;
+    if ((h>>21)!=0x7ff || ((h>>17)&3)!=1) return ERR_INVALID_PARAMETER;
     unsigned version=(h>>19)&3, protection=(h>>16)&1, bitrate_index=(h>>12)&15, rate_index=(h>>10)&3;
     unsigned padding=(h>>9)&1, mono=((h>>6)&3)==3;
     frame->sample_rate=(uint32_t)mp3_rates[version][rate_index];
@@ -564,5 +701,5 @@ static const RuntimeExport exports[]={
 };
 uintptr_t runtime_ajm_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
 void runtime_ajm_report(void) {
-    printf("Runtime: Ajm batches=%zu, jobs=%zu, ATRAC9 frames decoded=%zu\n",batches_run,jobs_run,frames_decoded);
+    printf("Runtime: Ajm batches=%zu, jobs=%zu, audio frames decoded=%zu\n",batches_run,jobs_run,frames_decoded);
 }

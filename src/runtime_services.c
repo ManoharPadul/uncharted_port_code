@@ -356,6 +356,29 @@ static void ui_save_prompt(uint32_t kind, uint32_t type, uint64_t value) {
     }
     if (!ui_save_show(&request)) ui_save.button=1;
 }
+static int save_text_equal(const char *a, const char *b) {
+    while (*a && *b) {
+        char x=*a++, y=*b++;
+        if (x>='A' && x<='Z') x=(char)(x-'A'+'a');
+        if (y>='A' && y<='Z') y=(char)(y-'A'+'a');
+        if (x!=y) return 0;
+    }
+    return !*a && !*b;
+}
+static const char *save_game_id(void) {
+    const char *id=getenv("BB_SAVE_GAME_ID");
+    if (id && (!strcmp(id,"u1") || !strcmp(id,"u2") || !strcmp(id,"u3"))) return id;
+    const char *exe=getenv("UNCHARTED_EXEC_PATH");
+    if (!exe || !*exe) exe=getenv("BB_EXEC_PATH");
+    if (!exe || !*exe) exe=getenv("BB_EXE");
+    if (!exe || !*exe) return "unknown";
+    const char *base=exe;
+    for (const char *p=exe; *p; ++p) if (*p=='/' || *p=='\\') base=p+1;
+    if (save_text_equal(base,"big2-ps4_Shipping.elf")) return "u2";
+    if (save_text_equal(base,"big3-ps4_Shipping.elf")) return "u3";
+    if (save_text_equal(base,"eboot.bin") || save_text_equal(base,"u1")) return "u1";
+    return "unknown";
+}
 static void ui_save_list(const unsigned char *param) {
     uint32_t type; const unsigned char *items;
     memcpy(&type,param+56,4); memcpy(&items,param+72,8);
@@ -365,6 +388,7 @@ static void ui_save_list(const unsigned char *param) {
     memcpy(&user,items,4); memcpy(&title,items+8,8); memcpy(&names,items+16,8);
     memcpy(&count,items+24,4); memcpy(&new_item,items+32,8); memcpy(&focus_pos,items+40,4);
     memcpy(&focus,items+48,8);
+    const char *game_id=save_game_id();
     BbSaveDataDialogRequest request; memset(&request,0,sizeof(request));
     request.view=1; request.disp_type=type;
     snprintf(request.title,sizeof(request.title),"%s",type==1 ? "Save" : type==2 ? "Load" : "Delete");
@@ -401,15 +425,29 @@ static void ui_save_list(const unsigned char *param) {
         if (!strncmp(request.items[i].dir_name,preferred,32)) { request.selected_index=i; break; }
     if (type==1 || type==2) {
         char last_selected[32];
-        if (runtime_savedata_get_last_selected(user,title,last_selected)) {
+        if (runtime_savedata_get_last_selected(user,title,game_id,last_selected)) {
+            int restored=0;
             for (uint32_t i=0;i<request.item_count;++i) {
                 if (!strncmp(request.items[i].dir_name,last_selected,32)) {
                     request.selected_index=i;
+                    restored=1;
                     break;
                 }
             }
+            if (restored)
+                printf("Save UI: restored last slot '%s' as row %u for %s, user %d, title %s\n",
+                       last_selected,request.selected_index,game_id,user,
+                       title && *title ? title : "(configured title ID)");
+            else
+                printf("Save UI: remembered slot '%s' is not in this %u-item list for %s, user %d, title %s\n",
+                       last_selected,request.item_count,game_id,user,
+                       title && *title ? title : "(configured title ID)");
+            if (restored)
+                runtime_savedata_set_last_selected(user,title,game_id,last_selected);
         }
     }
+    printf("Save UI: opening %s list for %s (%u slots, game focus %u, selected row %u)\n",
+           type==1 ? "save" : "load",game_id,request.item_count,focus_pos,request.selected_index);
     if (!ui_save_show(&request)) {
         if (focus_pos==0 && offer_new) ui_save.pick=0;
         else if (found>0) ui_save.pick=runtime_savedata_pick(user,title,
@@ -461,6 +499,16 @@ static ABI int32_t ui_save_status(void) {
             ui_save.waiting=0; ui_save.button=result.button;
             if (ui_save.mode==SAVE_LIST) {
                 const uint32_t row=result.selected_index;
+                /* Remember the highlighted existing slot even when the user backs out
+                 * or declines the overwrite prompt. Those are still deliberate slot
+                 * selections and must survive returning to the main menu/restarting. */
+                if ((ui_save.disp_type==1 || ui_save.disp_type==2) &&
+                    row<BB_SAVEDATA_DIALOG_MAX_ITEMS && ui_save.rows[row][0]) {
+                    runtime_savedata_set_last_selected(ui_save.user,ui_save.title,save_game_id(),ui_save.rows[row]);
+                    printf("Save UI: remembered selected slot '%s' for %s, user %d, title %s\n",
+                           ui_save.rows[row],save_game_id(),ui_save.user,
+                           ui_save.title[0] ? ui_save.title : "(configured title ID)");
+                }
                 if (!result.button || result.button==2 || row>=BB_SAVEDATA_DIALOG_MAX_ITEMS) {
                     ui_save.pick=-1; ui_save.cancelled=1;
                 } else if (ui_save.is_new[row]) {
@@ -469,11 +517,8 @@ static ABI int32_t ui_save_status(void) {
                     ui_save.pick=runtime_savedata_pick(ui_save.user,ui_save.title,
                         (const char (*)[32])ui_save.names,ui_save.count,4,ui_save.rows[row],ui_save.dir,ui_save.param);
                     if (ui_save.pick<0) ui_save.cancelled=1;
-                    else if (ui_save.disp_type==1 || ui_save.disp_type==2) {
-                        runtime_savedata_set_last_selected(ui_save.user,ui_save.title,ui_save.dir);
-                        printf("Save UI: remembered selected slot '%s' for user %d, title %s\n",
-                               ui_save.dir,ui_save.user,ui_save.title);
-                    }
+                    else printf("Save UI: confirmed %s row %u -> slot '%s' for %s\n",
+                                ui_save.disp_type==1 ? "save" : "load",row,ui_save.dir,save_game_id());
                 } else { ui_save.pick=-1; ui_save.cancelled=1; }
             } else if (!result.button) ui_save.cancelled=1;
             dialogs[2].status=3;

@@ -4,12 +4,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
-#include "common/uncharted_title.h"
 #include "core/memory.h"
 #include "shader_recompiler/info.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
+#include "video_core/renderer_vulkan/material_copy_policy.h"
+#include "video_core/amdgpu/resource_validation.h"
+#include "common/uncharted_title.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -144,7 +146,6 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::Compute
                                  Rasterizer& rasterizer) {
     auto& runtime = rasterizer.GetRuntime();
     auto& buffer_cache = rasterizer.GetBufferCache();
-
     // Copy shader defines three formatted buffers as inputs: control, source, and destination.
     const auto ctl_buf_sharp = info.buffers[0].GetSharp(info);
     const auto src_buf_sharp = info.buffers[1].GetSharp(info);
@@ -247,63 +248,8 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::Compute
 static constexpr u64 SCALAR_COPY_SHADER_HASH = 0x2d215c3b;    // one dword per workgroup
 static constexpr u64 SCALAR_COPY64_SHADER_HASH = 0x6a6422a9;  // 64 dwords per workgroup (U2)
 
-static bool ScalarCopyInvalidationEnabled() {
-    static const bool enabled = [] {
-        if (const char* env = std::getenv("BB_SCALAR_COPY_INVALIDATE")) {
-            return env[0] == '1';
-        }
-        // U3's scalar-copy HLE writes guest memory behind the normal CPU page-fault path. Keep
-        // both buffer and texture views coherent before that write; other titles retain the
-        // existing path unless explicitly enabled for an A/B test.
-        return Common::Uncharted::IsUncharted3ExecutableSelected();
-    }();
-    return enabled;
-}
-
-static bool WriteScalarCopyToGuest(Rasterizer& rasterizer, VAddr dst, VAddr src, u64 size) {
-    auto* memory = Core::Memory::Instance();
-    if (!memory->IsValidGpuMapping(src, size) || !memory->IsValidGpuMapping(dst, size)) {
-        return false;
-    }
-    if (ScalarCopyInvalidationEnabled()) {
-        // Adapted from zorde23/ucndc_pc's GOW3_HLE_INVALIDATE ordering:
-        // https://github.com/zorde23/ucndc_pc/blob/uc3/gpu/shadps4/video_core/renderer_vulkan/vk_shader_hle.cpp
-        // A guest CPU write normally invalidates the buffer and texture caches before touching
-        // backing memory. HLE bypasses that fault path, so reproduce its ordering here: finish
-        // prior host copies and deferred guest-visible writes, retire/preserve old GPU views,
-        // then write the bytes. Invalidating after TryWriteBacking could restore stale GPU data.
-        rasterizer.WaitHostCopies();
-        rasterizer.WaitDeferredSignals();
-        if (!rasterizer.InvalidateMemory(dst, size, true)) {
-            return false;
-        }
-    }
-    return memory->TryWriteBacking(reinterpret_cast<void*>(dst),
-                                   reinterpret_cast<const void*>(src), size);
-}
-
 static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::ComputeProgram& cs_program,
                                  Rasterizer& rasterizer, u64 group_size) {
-    // U2's 64-lane scalar-copy shader (6a6422a9) rendered RGB-corrupted sunlight when left on
-    // the GPU in the current port. The CPU HLE removes that artifact in the isolated A/B build.
-    // Keep an explicit opt-out for testing the original GPU path; this hash is shared by all
-    // dispatches using the 64-lane copy path, including character data.
-    // https://github.com/bc160201983/Uncharted-The-Nathan-Drake-Collection-PC-port
-    if (info.pgm_hash == SCALAR_COPY64_SHADER_HASH) {
-        static const bool allow_cpu_copy = [] {
-            const char* env = std::getenv("BB_SCALAR_COPY64_CPU");
-            return env ? env[0] != '0' : true;
-        }();
-        if (!allow_cpu_copy) {
-            static std::atomic_flag reported = ATOMIC_FLAG_INIT;
-            if (std::getenv("BB_COPY_SHADER_LOG") &&
-                !reported.test_and_set(std::memory_order_relaxed)) {
-                std::printf("Copy shader 6a6422a9 left on GPU (ordered character-data dispatches)\n");
-                std::fflush(stdout);
-            }
-            return false;
-        }
-    }
     if (info.buffers.size() != 2 || BbToggle::Disabled(BbToggle::MultiCopyShader)) {
         return false;
     }
@@ -313,7 +259,13 @@ static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::Compute
     }
     const auto src = info.buffers[0].GetSharp(info);
     const auto dst = info.buffers[1].GetSharp(info);
-    if (src.GetStride() != 4 || dst.GetStride() != 4 || !src.base_address || !dst.base_address) {
+    // CPU memcpy cannot implement source-channel constants, swizzled addressing,
+    // thread-indexed descriptors or multidimensional/workgroup variants. Use the
+    // real GPU shader for those, matching the reference's scalar-copy eligibility.
+    if (!AmdGpu::IsLinearDwordCopyBuffer(src, true) ||
+        !AmdGpu::IsLinearDwordCopyBuffer(dst, false) ||
+        !AmdGpu::IsLinearDwordCopyDispatch(group_size, cs_program.num_thread_x.full,
+                                          cs_program.dim_y, cs_program.dim_z)) {
         return false;
     }
     const u64 count =
@@ -333,6 +285,68 @@ static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::Compute
                     src.num_records, dst.num_records);
     }
     auto& buffer_cache = rasterizer.GetBufferCache();
+    static const bool material_coherency = [] {
+        return Common::Uncharted::EnvironmentValue("UNCHARTED_MATERIAL_COPY_SYNC",
+                                                   "BB_MATERIAL_COPY_SYNC") != "0";
+    }();
+    static const bool deferred_material_upload = [] {
+        return Common::Uncharted::EnvironmentValue("UNCHARTED_MATERIAL_DEFER_UPLOAD",
+                                                   "BB_MATERIAL_DEFER_UPLOAD") != "0";
+    }();
+    if (material_coherency &&
+        MaterialCopy::Eligible(info.pgm_hash, group_size, size, cs_program.dim_y, cs_program.dim_z) &&
+        rasterizer.IsMapped(src.base_address, size) && rasterizer.IsMapped(dst.base_address, size)) {
+        BbStats::Timer timer{BbStats::material_copy_ns};
+        auto* material_memory = Core::Memory::Instance();
+        const bool defer_upload = deferred_material_upload && MaterialCopy::CanDeferUpload(
+            buffer_cache.IsRegionGpuModified(src.base_address, size),
+            buffer_cache.IsRegionGpuModified(dst.base_address, size));
+        const bool copied = MaterialCopy::Execute(size,
+            [&] { return buffer_cache.PrepareMaterialSource(src.base_address, size); },
+            [&](void* values, u64 bytes) {
+                return material_memory->TryReadBacking(src.base_address, values, bytes);
+            },
+            [&](const void* values, u64 bytes) {
+                if (defer_upload) {
+                    // Match upstream's CPU-owned copy path: keep guest memory current,
+                    // then let the normal binding upload it. Do not drain the recorder
+                    // twice or allocate/copy a staging buffer for each tiny dispatch.
+                    if (!material_memory->TryWriteBacking(
+                            reinterpret_cast<void*>(dst.base_address), values, bytes)) {
+                        return false;
+                    }
+                    buffer_cache.InvalidateMemory(dst.base_address, bytes, true);
+                    return true;
+                }
+                return buffer_cache.WriteMaterialConstant(dst.base_address, values, bytes);
+            });
+        if (copied) {
+            // HLE skips BindBuffers, where a real storage-buffer dispatch invalidates
+            // sampled image aliases. Keep that publication step for both deferred CPU
+            // uploads and ordered GPU copies. Queued backing-write notifications alone
+            // deliberately preserve GPU-owned images and cannot replace this signal.
+            rasterizer.GetTextureCache().InvalidateMemoryFromGPU(dst.base_address, size);
+        }
+        if (BbStats::enabled) {
+            auto& counter = copied ? (defer_upload ? BbStats::material_deferred_copies
+                                                  : BbStats::material_ordered_copies)
+                                   : BbStats::material_fallback_copies;
+            counter.fetch_add(1, std::memory_order_relaxed);
+        }
+        static std::atomic<u32> reports{0};
+        if (reports.load(std::memory_order_relaxed) < 8 &&
+            reports.fetch_add(1, std::memory_order_relaxed) < 8) {
+            std::printf("Material constant coherency: %#llx -> %#llx (%llu bytes), %s\n",
+                        static_cast<unsigned long long>(src.base_address),
+                        static_cast<unsigned long long>(dst.base_address),
+                        static_cast<unsigned long long>(size),
+                        copied ? (defer_upload ? "CPU-owned; deferred upload"
+                                               : "guest and GPU updated in order")
+                               : "GPU fallback (ownership unresolved)");
+        }
+        return copied;
+    }
+
     // Uncharted copies depth surfaces this way (the scene depth into the copies its depth of
     // field and effects read). The image of the source lives on the GPU only: its contents go
     // into the source memory first, so the copy (and the image refreshed from the destination)
@@ -361,14 +375,7 @@ static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::Compute
         }();
         static const bool sync = [] {
             const char* env = std::getenv("BB_SCALAR_COPY_SYNC");
-            if (env) {
-                return env[0] == '1';
-            }
-            // U3's character/cloth constants can be produced by earlier queued GPU work, but
-            // the game's SRT walker consumes the scalar-copy destination from guest memory.
-            // Read back GPU-written sources by default for both the standalone title and the
-            // collection's big3 executable; keep U2's higher-throughput default unchanged.
-            return Common::Uncharted::IsUncharted3ExecutableSelected();
+            return env && env[0] == '1';
         }();
         const bool src_written = src_gpu && buffer_cache.IsRangeGpuWritten(src.base_address, size);
         static const bool small_sync = [] {
@@ -390,7 +397,8 @@ static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::Compute
             }
             if ((!src_written || sync) && memory->IsValidGpuMapping(src.base_address, size) &&
                 memory->IsValidGpuMapping(dst.base_address, size)) {
-                WriteScalarCopyToGuest(rasterizer, dst.base_address, src.base_address, size);
+                memory->TryWriteBacking(reinterpret_cast<void*>(dst.base_address),
+                                        reinterpret_cast<const void*>(src.base_address), size);
             }
         }
         static std::atomic<u32> total{0}, written{0};
@@ -408,13 +416,15 @@ static bool ExecuteScalarCopyHLE(const Shader::Info& info, const AmdGpu::Compute
             return false;
         }
     }
-    if (!WriteScalarCopyToGuest(rasterizer, dst.base_address, src.base_address, size)) {
+    if (!memory->IsValidGpuMapping(src.base_address, size) ||
+        !memory->IsValidGpuMapping(dst.base_address, size) ||
+        !memory->TryWriteBacking(reinterpret_cast<void*>(dst.base_address),
+                                 reinterpret_cast<const void*>(src.base_address), size)) {
         return false;
     }
     // The GPU's copy of the destination is refreshed from guest memory when next used.
-    if (!ScalarCopyInvalidationEnabled()) {
-        buffer_cache.InvalidateMemory(dst.base_address, size, true);
-    }
+    buffer_cache.InvalidateMemory(dst.base_address, size, true);
+    rasterizer.GetTextureCache().InvalidateMemoryFromGPU(dst.base_address, size);
     return true;
 }
 

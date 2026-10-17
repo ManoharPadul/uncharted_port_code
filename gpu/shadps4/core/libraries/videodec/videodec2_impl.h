@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "videodec2.h"
+#include "movie_session.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -25,6 +26,8 @@ public:
                OrbisVideodec2OutputInfo& outputInfo);
     s32 Flush(OrbisVideodec2FrameBuffer& frameBuffer, OrbisVideodec2OutputInfo& outputInfo);
     s32 Reset();
+
+    MovieSession movie_session;
 
 private:
     AVFrame* ConvertNV12Frame(AVFrame& frame);

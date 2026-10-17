@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include "common/uncharted_title.h"
 #include "core/emulator_settings.h"
+#include "common/uncharted_title.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/profile.h"
 #include "video_core/buffer_cache/buffer_cache.h"
@@ -97,9 +97,12 @@ void Visit(Info& info, const IR::Inst& inst) {
         info.uses_group_shuffle = true;
         break;
     case IR::Opcode::ReadLane:
-    case IR::Opcode::ReadFirstLane:
     case IR::Opcode::WriteLane:
         info.uses_group_ballot = true;
+        break;
+    case IR::Opcode::ReadFirstLane:
+        info.uses_group_ballot = true;
+        info.uses_group_shuffle = true;
         break;
     case IR::Opcode::Discard:
     case IR::Opcode::DiscardCond:
@@ -177,12 +180,13 @@ void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
         }
     }
 
-    // U3's matching material fragment shader requires live DMA reads even when the global
-    // direct-memory option is disabled.
-    const bool u3_gpu_material_reads = Common::Uncharted::IsUncharted3ExecutableSelected() &&
-                                       info.sw_stage == SwStage::Fragment &&
-                                       info.pgm_hash == 0xc6ee45bbULL;
-    if (!EmulatorSettings.IsDirectMemoryAccessEnabled() && !u3_gpu_material_reads) {
+    // Restore only the material-reader exception from the user's shadPS4 build,
+    // independently of pub/skinning descriptor and permutation recovery.
+    const bool u3_material_dma = Common::Uncharted::IsUncharted3ExecutableSelected() &&
+        info.sw_stage == SwStage::Fragment && info.pgm_hash == 0xc6ee45bbULL &&
+        Common::Uncharted::EnvironmentValue("UNCHARTED_U3_MATERIAL_DMA",
+                                           "BB_U3_MATERIAL_DMA") != "0";
+    if (!EmulatorSettings.IsDirectMemoryAccessEnabled() && !u3_material_dma) {
         info.uses_dma = false;
         info.readconst_types = Info::ReadConstType::None;
     }

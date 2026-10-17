@@ -1,12 +1,16 @@
 """Boundary tests for the native loader; uses tiny synthetic x86-64 images."""
 from paths import ROOT
 from pathlib import Path
+import os
 import struct
 import subprocess
 import tempfile
 import unittest
 
 EXE = ROOT / 'out/bb-probe'
+if not EXE.exists():
+    # The Windows build names the same guest loader uncharted-runtime.exe.
+    EXE = ROOT / 'out/uncharted-runtime.exe'
 
 
 def package(code, relocs=(), names=(), capabilities=None):
@@ -33,8 +37,55 @@ def native_package(name='fixture-native', binding_address=4112, binding_kind=1,
             + struct.pack('<8Q',32,1,0,0,40,1,1,0) + image)
 
 
+def eop_fixture(sib_compare=True, near_branch=False, immediate=0, wrong_message=False,
+                skip_assert=True, other_lea=False):
+    # The loader only scans this assertion site; the entry stub exits through an import.
+    code = bytearray(4096)
+    code[:8] = b'\xff\x25\x02\0\0\0\x90\x90'
+    compare = 0x100
+    if sib_compare:
+        code[compare:compare+9] = b'\x48\x83\xbc\x08\x28\x0a\0\0\0'
+        branch = compare + 9
+    else:
+        code[compare:compare+8] = b'\x48\x83\xb8\x28\x0a\0\0\0'
+        branch = compare + 8
+    code[branch-1] = immediate
+    branch_end = branch + (6 if near_branch else 2)
+    assert_block = 0x180
+    success = assert_block if skip_assert else 0x118
+    if near_branch:
+        code[branch:branch_end] = b'\x0f\x85' + struct.pack('<i', success-branch_end)
+    else:
+        code[branch:branch_end] = b'\x75' + struct.pack('<b', success-branch_end)
+    code[branch_end:branch_end+7] = b'\x48\x8b\x05\0\0\0\0'
+    lea = 0x120
+    text = 0x200
+    code[lea:lea+7] = (b'\x4c\x8d\x05' if other_lea else b'\x48\x8d\x3d') + struct.pack('<i', text-(lea+7))
+    message = b'GetRenderFrameParams(frameToFreeInstancesFor)->m_gfxEopTick\0'
+    if wrong_message:
+        message = message.replace(b'm_gfxEopTick', b'm_otherTick')
+    code[text:text+len(message)] = message
+    return package(bytes(code), [(8, 1, 0, 0)], ['fixture-import'])
+
+
 @unittest.skipUnless(EXE.exists(), 'build native probe first')
 class LoaderTests(unittest.TestCase):
+    def test_eop_wait_version_patterns(self):
+        for sib in (False, True):
+            for near in (False, True):
+                for lea in (False, True):
+                    with self.subTest(sib=sib, near=near, lea=lea):
+                        r=self.run_image(eop_fixture(sib, near, other_lea=lea))
+                        self.assertEqual(r.returncode,20,r.stdout+r.stderr)
+                        self.assertIn('EOP tick check at 0x100 waits for the GPU',r.stdout)
+
+    def test_eop_wait_does_not_patch_other_conditions(self):
+        for options in ({'immediate':1}, {'wrong_message':True}, {'skip_assert':False}):
+            with self.subTest(options=options):
+                r=self.run_image(eop_fixture(**options))
+                self.assertEqual(r.returncode,20,r.stdout+r.stderr)
+                self.assertNotIn('EOP tick check at 0x100 waits for the GPU',r.stdout)
+
     def test_invalid_content_profile_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'content.bin'
@@ -115,8 +166,16 @@ class LoaderTests(unittest.TestCase):
 
     def test_illegal_instruction_reports_guest_offset(self):
         r = self.run_image(package(b'\x0f\x0b'))
-        self.assertEqual(r.returncode, 132)
-        self.assertIn('at guest offset 0x0,', r.stderr)
+        # POSIX exits with 128+SIGILL; Windows reports the unhandled exception as status 3.
+        self.assertEqual(r.returncode, 3 if os.name == 'nt' else 132)
+        self.assertIn('at guest offset 0x0', r.stderr)
+
+    @unittest.skipUnless(os.name=='nt','Windows exception translation')
+    def test_guest_assert_interrupt_is_not_reported_as_bad_data_pointer(self):
+        r=self.run_image(package(b'\xcd\x41'))
+        self.assertEqual(r.returncode,3,r.stdout+r.stderr)
+        self.assertIn('explicit guest assertion/halt (int 0x41)',r.stderr)
+        self.assertIn('r14=',r.stderr)
 
     def test_runtime_returns_from_verified_init_env(self):
         # Align stack, call _init_env through +32, then tail-jump to unknown +40.

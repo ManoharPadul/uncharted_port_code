@@ -356,7 +356,11 @@ constexpr NumberConversion MapNumberConversion(const NumberFormat num_fmt,
         case DataFormat::Format16_16_16_16:
             return NumberConversion::Sint16ToSnormNz;
         default:
-            UNREACHABLE_MSG("data_fmt = {}", u32(data_fmt));
+            // No implemented SNORM_NZ conversion exists for this layout. Resource
+            // tables can contain an inactive/garbage sharp during a handoff; do
+            // not terminate the entire guest while specializing that descriptor.
+            // Preserve the raw interpretation, as the upstream port fallback does.
+            return NumberConversion::None;
         }
     }
     default:
