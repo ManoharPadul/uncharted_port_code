@@ -100,6 +100,13 @@ public:
         slot_images[image_id].tick_accessed_last = scheduler.CurrentTick();
     }
 
+    /// Guest ranges backed by GPU-owned image contents that must survive CPU-state handoff.
+    [[nodiscard]] std::vector<std::pair<VAddr, VAddr>> GpuOwnedRangesForHandoff();
+    /// Retire CPU-authoritative images before switching the guest scene/state.
+    [[nodiscard]] u64 PrepareForGuestStateHandoff();
+    /// Backing writes bypass fault tracking. Publish invalidations on the cache-owning thread.
+    void NoteBackingWrite(VAddr address, u64 size);
+
     TileManager& GetTileManager() noexcept {
         return tile_manager;
     }
@@ -107,16 +114,14 @@ public:
     /// Invalidates any image in the logical page range.
     void InvalidateMemory(VAddr addr, size_t size);
 
-    /// Backing writes bypass fault tracking. Publish invalidations on the cache-owning thread.
-    void NoteBackingWrite(VAddr address, u64 size);
+    /// Marks an image as dirty if it exists at the provided address.
+    /// whole_range (bbport): the GPU wrote exactly [address, address + max_size), so every image
+    /// overlapping it is dirty, not only one starting at the address (copies moving textures).
+    void InvalidateMemoryFromGPU(VAddr address, size_t max_size, bool whole_range = false);
 
-    /// Scene boundary: retire CPU-backed identities without downloading old GPU contents.
-    u64 PrepareForGuestStateHandoff();
-    /// Guest ranges whose current image contents cannot be rebuilt from CPU backing.
-    std::vector<std::pair<VAddr, VAddr>> GpuOwnedRangesForHandoff();
-
-    /// Marks every image overlapping the buffer-write range dirty, including interior mips.
-    void InvalidateMemoryFromGPU(VAddr address, size_t max_size);
+    /// bbport: after the button prompts switched between the game's pictures, the keyboard's and
+    /// Xbox, the button prompt pictures are uploaded again (button_prompts.h). GPU thread, once per submission.
+    void UpdateButtonPrompts();
 
     /// Evicts any images that overlap the unmapped range.
     void UnmapMemory(VAddr cpu_addr, size_t size);
@@ -278,6 +283,13 @@ public:
         HTile,
     };
 
+    /// bbport (Mevlock): metadata clears so far. A draw that reuses the previous draw's render
+    /// state (Rasterizer::BeginRendering's memo) does not look at the clear masks: a clear made in
+    /// between without recording anything (a DMA fill) was skipped, and the draw went on with the
+    /// old contents. The memo holds only while this is unchanged.
+    [[nodiscard]] u64 MetaClears() const noexcept {
+        return meta_clears.load(std::memory_order_relaxed);
+    }
     /// Returns meta type if the specified address is a metadata surface.
     std::optional<MetaType> IsMeta(VAddr address) const {
         auto it = surface_metas.find(address);
@@ -301,6 +313,7 @@ public:
         auto it = surface_metas.find(address);
         if (it != surface_metas.end()) {
             it.value().clear_mask = u32(-1);
+            meta_clears.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
         return false;
@@ -447,11 +460,16 @@ private:
     };
     tsl::robin_map<VAddr, RenderTargetRecord> last_rt_address;
     u64 total_used_memory = 0;
+    u64 registered_image_bytes = 0; ///< bbport: guest bytes of registered images (diagnostics)
+    bool tight_budget = false;                  ///< bbport: card under ~5 GB
+    std::atomic<u64> pending_free_bytes{0};     ///< bbport: deleted, not yet destroyed
     u64 gc_evictions = 0, gc_downloads = 0; ///< bbport: pressure report
     std::chrono::steady_clock::time_point gc_report_time{};
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = 0;
     u64 critical_gc_memory = 0;
+    /// bbport: the marks computed at startup (cards of 8 GB and up lift them from the live budget).
+    u64 base_trigger_gc_memory = 0, base_pressure_gc_memory = 0, base_critical_gc_memory = 0;
     u64 total_used_samplers = 0;
     u64 trigger_gc_samplers = 0;
     u64 pressure_gc_samplers = 0;
@@ -460,6 +478,11 @@ private:
     Common::LeastRecentlyUsedCache<ImageId, u64> lru_cache;
     Common::LeastRecentlyUsedCache<u64, u64> sampler_lru_cache;
     const bool readback_linear_images;
+    /// bbport: tiny render results (a few pixels) the game reads on the CPU, copied back to
+    /// guest memory without waiting (TinyReadback).
+    std::unordered_set<ImageId> tiny_download_images;
+    /// bbport: whether the image is such a result: at most 4x4 pixels, linear or 1x1.
+    [[nodiscard]] static bool TinyReadback(const Image& image);
     PageTable page_table;
     std::mutex mutex;
     std::mutex backing_writes_mutex;
@@ -483,6 +506,7 @@ private:
     };
     std::array<FindImageCacheEntry, 1024> find_image_cache{};
     std::atomic<u64> registry_generation{0};
+    u32 button_prompt_switches = 0;
     std::mutex samplers_mutex;
     std::mutex download_images_mutex;
     struct MetaDataInfo {
@@ -490,6 +514,7 @@ private:
         s32 clear_mask = -1;
     };
     tsl::robin_map<VAddr, MetaDataInfo> surface_metas;
+    std::atomic<u64> meta_clears{0}; ///< see MetaClears
 };
 
 } // namespace VideoCore

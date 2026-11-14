@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import runpy
 import shutil
 import subprocess
@@ -27,13 +28,15 @@ FROZEN = getattr(sys, 'frozen', False)
 PORT_DIR = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PORT_DIR / 'scripts'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import trophies  # noqa: E402
+import uncharted_i18n  # noqa: E402
 DATA_DIR = Path(os.environ.get('BB_DATA_DIR', PORT_DIR))
 CONFIG_DIR = Path(os.environ.get('APPDATA', Path.home())) / 'uncharted-launcher'
 CONFIG_FILE = CONFIG_DIR / 'settings.json'
 NAME = 'Uncharted'
 AUTHOR = 'Manohar Padul (Mindro)'
 # Launcher version displayed in the sidebar.
-VERSION = '0.0.1'
+VERSION = '1.0.1'
 MAX_LOG_LINES = 6000
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
@@ -56,6 +59,7 @@ PRESENT_MODES = [('Mailbox', 'Mailbox (low latency, no tearing)'), ('Fifo', 'FIF
 FRAME_RATES = [('60', '60 FPS (as on PS4)'), ('120', '120 FPS'), ('144', '144 FPS (experimental)'),
                ('165', '165 FPS (experimental)'), ('240', '240 FPS (experimental)')]
 READBACKS = [('', 'Relaxed (default)'), ('0', 'Off'), ('2', 'Precise')]
+FIX_TOGGLE = [('auto', 'Automatic (recommended)'), ('1', 'On'), ('0', 'Off')]
 # The games render 1920x1080; the window (or the screen in fullscreen) gets that image scaled
 # to its size: FSR 1 (EASU) or bilinear, then RCAS sharpening (BB_RCAS_ATTENUATION, lower
 # is sharper).
@@ -67,12 +71,14 @@ SHARPENING = [('off', 'Off'), ('1000', 'Low'), ('500', 'Medium'), ('250', 'High'
 # Temporal anti-aliasing at the games' 1920x1080 (BB_UPSCALER): it takes the scene before the
 # games' post-processing with their own motion vectors, so it replaces their edge smoothing.
 ANTI_ALIASING = [('off', "Off (the game's own)"), ('taa', 'TAA'), ('fsr3', 'AMD FSR 3.1 (Native AA)'),
-                 ('fsr4', 'AMD FSR 4 (Native AA)'), ('dlss', 'NVIDIA DLSS (DLAA, GeForce RTX)')]
+                 ('fsr4', 'AMD FSR 4 (Native AA)'), ('dlss', 'NVIDIA DLSS (DLAA, GeForce RTX)'),
+                 ('xess', 'Intel XeSS')]
 FSR411 = ('fsr411', 'AMD FSR 4.1.1 (Native AA)')
 AA_SHARPNESS = [('0', 'Off'), ('0.2', 'Low'), ('0.4', 'Medium'), ('0.7', 'High')]
 # Frames generated between two of the game's (BB_FRAME_GEN, BB_FRAME_GEN_MULTIPLIER).
 FRAME_GENERATION = [('off', 'Off'), ('fsr3', 'AMD FSR 3 Frame Generation (any GPU)'),
                     ('dlss', 'NVIDIA DLSS Frame Generation (GeForce RTX 40/50)')]
+LOW_LATENCY = [('0', 'Off'), ('1', 'On'), ('2', 'On + boost (NVIDIA GPU clocks stay up)')]
 FRAME_GEN_MULTIPLIERS = [('2', '2× (one generated frame)'), ('3', '3× (DLSS on GeForce RTX 50)'),
                          ('4', '4× (DLSS on GeForce RTX 50)')]
 # Controls (input.ini, read by the game: src/runtime_pad.c). Actions with their PS4 names, the
@@ -124,19 +130,42 @@ TK_KEYS = {'space': 'Space', 'Return': 'Return', 'Escape': 'Escape', 'Tab': 'Tab
 RESERVED_KEYS = {'Insert': 'Insert opens the in-game settings menu.',
                  'Alt_L': 'Left Alt frees the mouse cursor while held.'}
 
-APP_DEFAULTS = {'game_dir': '', 'user_dir': '', 'start': 'u1', 'language': '1', 'player_name': '',
+APP_DEFAULTS = {'game_dir': '', 'game_dir_u1': '', 'game_dir_u2': '', 'game_dir_u3': '',
+                'user_dir': '', 'start': 'u1', 'language': '1', 'ui_language': '',
+                'player_name': '',
                 'fullscreen': False, 'present_mode': 'Mailbox', 'frame_rate': '60', 'show_fps': False,
+                'skip_friends_notice': True, 'low_latency': '0',
+                'jitter': True, 'fsr4_invert_jitter': False,
+                'dlss_xess_invert_jitter': False, 'frame_stats': False,
                 'readbacks': '',
                 'window_size': '1920x1080', 'scaler': 'fsr1', 'sharpening': '500',
                 'anti_aliasing': 'off', 'aa_sharpness': '0.2', 'frame_generation': 'off',
+                'full_res_textures': False, 'hires_shadows': False,
+                'disable_gpu_texture_alias_refresh': False, 'disable_transition_cleanup': False,
                 'frame_gen_multiplier': '2', 'extra_env': '', 'close_on_play': False,
+                'u2_exact_gpu_results': 'auto', 'u2_mesh_raycaster_copies': 'auto',
+                'u3_scalar_copy_pipeline': 'auto',
+                'aim_turret_focus': 'auto', 'brightness_flicker_fix': 'auto',
+                'depth_of_field': 'auto',
+                'small_video_memory_mode': 'auto', 'idle_worker_sleep': 'auto',
+                'ps4_thread_priorities': 'auto', 'small_buffer_readback': 'auto',
+                'u2_convoy_fix': 'auto', 'u3_sinking_fix': 'auto',
+                'weapon_table_sync': 'auto',
+                'button_prompts': 'auto', 'pad_vibration': True, 'pad_vibration_strength': '100',
+                'trophy_game': 'u1',
+                'art_banner': '', 'art_u1': '', 'art_u2': '', 'art_u3': '', 'steam_art': '', 'art_crops': {},
+                'shortcut_name': 'Uncharted: The Nathan Drake Collection', 'shortcut_icon': '',
+                **{f'{game}_infinite_{cheat}': False
+                   for game, _title, _subtitle, _exe in GAMES for cheat in ('health', 'ammo')},
                 'mouse_look': True, 'mouse_sensitivity': '1.0', 'mouse_invert_y': False,
                 'pad_invert_y': False, 'key_bindings': {}, 'pad_bindings': {}}
 
+UI_LANGUAGE = 'en'
+
 
 def _(text):
-    """Translations come later; every text goes through here."""
-    return text
+    """Translate launcher text, keeping English as the fallback."""
+    return uncharted_i18n.translate(UI_LANGUAGE, text)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -213,6 +242,10 @@ SHARED_INI_FIELDS = {
     'frame_generation': 'frame_gen',
     'frame_gen_multiplier': 'frame_gen_multiplier',
     'show_fps': 'show_fps',
+    'jitter': 'jitter',
+    'fsr4_invert_jitter': 'fsr4_invert_jitter',
+    'dlss_xess_invert_jitter': 'dlss_xess_invert_jitter',
+    'depth_of_field': 'effect_dof',
 }
 
 
@@ -243,12 +276,22 @@ def apply_ini_settings(settings, values=None):
                 settings['aa_sharpness'] = sharpness
         except ValueError:
             pass
+    if values.get('sharpen') in {'0', 'false', 'False', 'off'}:
+        # The launcher slider represents effective sharpening, not just a strength whose
+        # renderer-side enable switch may still be off.
+        settings['aa_sharpness'] = '0'
     if 'frame_gen' in values and values['frame_gen'] in {v for v, _ in FRAME_GENERATION}:
         settings['frame_generation'] = values['frame_gen']
     if 'frame_gen_multiplier' in values and values['frame_gen_multiplier'] in {v for v, _ in FRAME_GEN_MULTIPLIERS}:
         settings['frame_gen_multiplier'] = values['frame_gen_multiplier']
     if 'show_fps' in values:
         settings['show_fps'] = values['show_fps'] not in {'0', 'false', 'False', 'off'}
+    for field in ('jitter', 'fsr4_invert_jitter', 'dlss_xess_invert_jitter'):
+        key = SHARED_INI_FIELDS[field]
+        if key in values:
+            settings[field] = values[key] not in {'0', 'false', 'False', 'off'}
+    if 'effect_dof' in values and values['effect_dof'] in {'0', '1'}:
+        settings['depth_of_field'] = values['effect_dof']
     return values
 
 
@@ -281,13 +324,18 @@ def set_ini(key, value):
     write_ini_values({key: value})
 
 
-def game_info(folder):
+def game_info(folder, own_game=None):
     """{'title', 'id', 'version', 'games': [keys present]} of a game folder, or None."""
     folder = Path(folder or '.')
-    if not (folder / 'eboot.bin').is_file():
+    games = [key for key, _n, _s, exe in GAMES if (folder / exe).is_file()]
+    own_exe = next((exe for key, _n, _s, exe in GAMES if key == own_game), None)
+    if own_game and own_game not in games and (
+            (folder / 'eboot.bin').is_file() or (own_exe and (folder / own_exe).is_file())):
+        games.append(own_game)
+    if not (folder / 'eboot.bin').is_file() and not (own_exe and (folder / own_exe).is_file()):
         return None
     info = {'title': 'Uncharted', 'id': folder.name, 'version': '?',
-            'games': [key for key, _n, _s, exe in GAMES if (folder / exe).is_file()]}
+            'games': games}
     try:
         from prepare import sfo
         values = sfo((folder / 'sce_sys/param.sfo').read_bytes())
@@ -295,6 +343,39 @@ def game_info(folder):
                     id=values.get('TITLE_ID', info['id']), version=values.get('APP_VER', '?'))
     except (OSError, ValueError, ImportError):
         pass
+    return info
+
+
+def game_folder(settings, key):
+    """A per-game dump takes precedence; an empty path uses the collection folder."""
+    return str(settings.get(f'game_dir_{key}', '') or settings.get('game_dir', '')).strip()
+
+
+def available_games(settings):
+    """Game keys found in the collection folder or any configured separate game folder."""
+    present = set((game_info(settings.get('game_dir')) or {}).get('games', ()))
+    for key, _title, _subtitle, _exe in GAMES:
+        own = str(settings.get(f'game_dir_{key}', '') or '').strip()
+        if own:
+            present.update((game_info(own, key) or {}).get('games', ()))
+    return present
+
+
+def selected_game_info(settings, key):
+    """Metadata for the selected title, with all found titles included for the library cards."""
+    own = str(settings.get(f'game_dir_{key}', '') or '').strip()
+    folder = own or settings.get('game_dir', '')
+    info = game_info(folder, key if own else None)
+    if not info:
+        info = game_info(settings.get('game_dir'))
+    if not info:
+        for candidate, _title, _subtitle, _exe in GAMES:
+            own = str(settings.get(f'game_dir_{candidate}', '') or '').strip()
+            if own and (info := game_info(own, candidate)):
+                break
+    if info:
+        info['games'] = sorted(available_games(settings), key=lambda item: next(
+            i for i, (game, *_rest) in enumerate(GAMES) if game == item))
     return info
 
 
@@ -336,7 +417,9 @@ def write_input_ini(s):
              f"mouse_look={1 if s.get('mouse_look', True) else 0}",
              f"mouse_sensitivity={s.get('mouse_sensitivity') or '1.0'}",
              f"mouse_invert_y={1 if s.get('mouse_invert_y') else 0}",
-             f"pad_invert_y={1 if s.get('pad_invert_y') else 0}"]
+             f"pad_invert_y={1 if s.get('pad_invert_y') else 0}",
+             f"pad_vibration={1 if s.get('pad_vibration', True) else 0}",
+             f"pad_vibration_strength={s.get('pad_vibration_strength', '100')}"]
     lines += [f'key.{action}={keys.get(action, "")}' for action in DEFAULT_KEYS]
     lines += [f'pad.{action}={pad.get(action, "none")}' for action in DEFAULT_PAD]
     path = input_ini_path()
@@ -350,9 +433,13 @@ def game_environment(s, start=None):
     # launcher profile override those edits when starting via Play or the command-line mode.
     s = dict(s)
     apply_ini_settings(s)
+    dof = str(s.get('depth_of_field', 'auto'))
+    if dof in {'auto', '0', '1'}:
+        write_ini_values({'effect_dof': '1' if dof == 'auto' else dof})
     env = dict(os.environ)
     executable = str(start or s['start'])
-    game = game_info(s['game_dir']) or {}
+    own_folder = str(s.get(f'game_dir_{executable}', '') or '').strip()
+    game = game_info(own_folder or s['game_dir'], executable if own_folder else None) or {}
     title_id = str(game.get('id') or '')
     config = str(ini_path())
     env['UNCHARTED_CONFIG'] = config
@@ -362,18 +449,39 @@ def game_environment(s, start=None):
     except OSError:
         pass
     env['BB_GAME_DIR'] = s['game_dir']
+    for key, _title, _subtitle, _exe in GAMES:
+        own_folder = str(s.get(f'game_dir_{key}', '') or '').strip()
+        if own_folder:
+            env[f'BB_GAME_DIR_{key.upper()}'] = own_folder
+        else:
+            env.pop(f'BB_GAME_DIR_{key.upper()}', None)
     env['BB_EXE'] = executable
-    # Renderer compatibility fixes are selected by the actual title/executable. Keep the old
-    # BB_* names for existing runtime hooks while making the Uncharted names canonical.
-    env['UNCHARTED_EXEC_PATH'] = executable
+    # Renderer fixes compare the guest path (not the launcher's u1/u2/u3 selection key).
+    # run.py normalizes this again after resolving loadexec/title-specific executables.
+    guest_executable = next((exe for key, _title, _subtitle, exe in GAMES
+                             if key == executable), executable)
+    guest_path = f'/app0/{Path(guest_executable).name}'
+    env['UNCHARTED_EXEC_PATH'] = guest_path
     env['UNCHARTED_TITLE_ID'] = title_id
-    env['BB_EXEC_PATH'] = executable
+    env['BB_EXEC_PATH'] = guest_path
     env['BB_TITLE_ID'] = title_id
+    # U3 emits many scalar-copy compute packets; optionally keep them on the ordered recorder
+    # instead of draining it for every DispatchDirect. U1/U2 retain the conservative behavior.
+    env.pop('BB_PIPELINE_SCALAR_HLE', None)
+    scalar_copy_pipeline = str(s.get('u3_scalar_copy_pipeline', 'auto'))
+    if executable == 'u3' and scalar_copy_pipeline != '0':
+        env['BB_PIPELINE_SCALAR_HLE'] = '1'
+    elif executable == 'u3' and scalar_copy_pipeline == '0':
+        env['BB_PIPELINE_SCALAR_HLE'] = '0'
     if s['user_dir']:
         env['BB_USER_DIR'] = s['user_dir']
     env['BB_LANGUAGE'] = s['language']
     if str(s['player_name']).strip():
         env['BB_USER_NAME'] = str(s['player_name']).strip()
+    if s.get('skip_friends_notice', True):
+        env['BB_OFFLINE_NPID'] = '1'
+    else:
+        env.pop('BB_OFFLINE_NPID', None)
     env['BB_FULLSCREEN'] = '1' if s['fullscreen'] else '0'
     env['BB_PRESENT_MODE'] = s['present_mode']
     env['BB_VBLANK_HZ'] = str(s.get('frame_rate') or '60')
@@ -387,12 +495,96 @@ def game_environment(s, start=None):
     env['BB_FSR_SHARPNESS'] = str(s.get('aa_sharpness') or '0')
     env['BB_FRAME_GEN'] = str(s.get('frame_generation') or 'off')
     env['BB_FRAME_GEN_MULTIPLIER'] = str(s.get('frame_gen_multiplier') or '2')
+    env['BB_LOW_LATENCY'] = str(s.get('low_latency') or '0')
+    if s.get('frame_stats'):
+        env['BB_FRAME_STATS'] = '1'
+    env['BB_BUTTON_PROMPTS'] = str(s.get('button_prompts') or 'auto')
+    env['BB_CHEATS'] = ','.join(
+        f'{game}:{cheat}' for game, _title, _subtitle, _exe in GAMES for cheat in ('health', 'ammo')
+        if s.get(f'{game}_infinite_{cheat}'))
     if s.get('readbacks'):
         env['UNCHARTED_READBACKS'] = str(s['readbacks'])
+    exact_gpu = str(s.get('u2_exact_gpu_results', 'auto'))
+    if exact_gpu in ('0', '1'):
+        # BB_GPU_MERGE=0 is the exact, synchronous path. Keep it opt-in capable despite the
+        # runtime's default safety guard; the normal automatic U2 profile remains unchanged.
+        env['BB_GPU_MERGE'] = '0' if exact_gpu == '1' else '1'
+        if exact_gpu == '1':
+            env['BB_ALLOW_GPU_MERGE_OVERRIDE'] = '1'
+        else:
+            env.pop('BB_ALLOW_GPU_MERGE_OVERRIDE', None)
+    else:
+        env.pop('BB_GPU_MERGE', None)
+        env.pop('BB_ALLOW_GPU_MERGE_OVERRIDE', None)
+    mesh_copies = str(s.get('u2_mesh_raycaster_copies', 'auto'))
+    if mesh_copies in ('0', '1'):
+        env['BB_SCALAR_COPY64_SYNC'] = '2' if mesh_copies == '1' else '0'
+        env['BB_SCALAR_COPY64_DEFER'] = '1' if mesh_copies == '1' else '0'
+    else:
+        env.pop('BB_SCALAR_COPY64_SYNC', None)
+        env.pop('BB_SCALAR_COPY64_DEFER', None)
+    aim_focus = str(s.get('aim_turret_focus', 'auto'))
+    if aim_focus in ('0', '1'):
+        env['BB_TINY_READBACK'] = aim_focus
+    else:
+        env.pop('BB_TINY_READBACK', None)
+    small_readback = str(s.get('brightness_flicker_fix', s.get('small_buffer_readback', 'auto')))
+    if small_readback in ('0', '1'):
+        env['BB_READBACK_SMALL_BUFFERS'] = small_readback
+    else:
+        env.pop('BB_READBACK_SMALL_BUFFERS', None)
+    vram_mode = str(s.get('small_video_memory_mode', 'auto'))
+    if vram_mode in ('0', '1'):
+        # The low-memory path is the default up to 8 GiB; BB_VRAM_LEGACY=1 opts out.
+        env['BB_VRAM_LEGACY'] = '0' if vram_mode == '1' else '1'
+    else:
+        env.pop('BB_VRAM_LEGACY', None)
+    worker_sleep = str(s.get('idle_worker_sleep', 'auto'))
+    if worker_sleep in ('0', '1'):
+        env['BB_JOB_SLEEP'] = worker_sleep
+    else:
+        env.pop('BB_JOB_SLEEP', None)
+    thread_priorities = str(s.get('ps4_thread_priorities', 'auto'))
+    if thread_priorities in ('0', '1'):
+        env['BB_THREAD_PRIO'] = thread_priorities
+    else:
+        env.pop('BB_THREAD_PRIO', None)
+    u2_convoy_fix = str(s.get('u2_convoy_fix', 'auto'))
+    if u2_convoy_fix in ('0', '1'):
+        env['BB_CONVOY_SINK'] = u2_convoy_fix
+    else:
+        env.pop('BB_CONVOY_SINK', None)
+    u3_sinking_fix = str(s.get('u3_sinking_fix', 'auto'))
+    if u3_sinking_fix in ('0', '1'):
+        env['BB_COPY64_EOP_READBACK'] = u3_sinking_fix
+        env['BB_READBACK_SMALL_GATE'] = u3_sinking_fix
+        env['BB_COPY64_EOP_GATE'] = u3_sinking_fix
+    else:
+        # Automatic keeps the character raycaster publication ordered: wait only for the
+        # copy64 records before the EOP label. Gating every small GPU result (On) is
+        # substantially more expensive and is only needed as a broader compatibility fallback.
+        env['BB_COPY64_EOP_READBACK'] = '1'
+        env['BB_COPY64_EOP_GATE'] = '1'
+        env['BB_READBACK_SMALL_GATE'] = '0'
+    weapon_sync = str(s.get('weapon_table_sync', 'auto'))
+    if weapon_sync in ('0', '1'):
+        env['UNCHARTED_WEAPON_TABLE_SYNC'] = weapon_sync
+    else:
+        env.pop('UNCHARTED_WEAPON_TABLE_SYNC', None)
     for item in str(s['extra_env']).split():
         if '=' in item:
             key, value = item.split('=', 1)
             env[key] = value
+    # Keep the launcher choice authoritative over inherited or stale Advanced/extra_env values.
+    # DLSS Neural Rendering was removed; ignore stale launcher and inherited settings.
+    env.pop('BB_DLSS_NR', None)
+    env['UNCHARTED_HIRES_SHADOWS'] = '1' if s.get('hires_shadows', False) else '0'
+    env['UNCHARTED_FULL_RES_TEXTURES'] = '1' if s.get('full_res_textures', False) else '0'
+    # Restore the texture coherency and scene handoff paths used by the v1.0.0 runtime.
+    # Keep this choice authoritative over stale Advanced/extra_env overrides during the A/B test.
+    env['BB_GPU_TEXTURE_ALIAS_REFRESH'] = '0' if s.get('disable_gpu_texture_alias_refresh', False) else '1'
+    env['UNCHARTED_TRANSITION_CLEANUP'] = '0' if s.get('disable_transition_cleanup', False) else '1'
+    env['UNCHARTED_HANDOFF_CPU_REFRESH'] = '1'
     # One-shot diagnostic scripts set this in the parent process. Keep that explicit
     # request from being masked by a stale saved Advanced/extra_env entry.
     if 'BB_FRAME_STATS' in os.environ:
@@ -413,15 +605,23 @@ COLORS = {'surface': SURFACE, 'card': CARD, 'card_hi': CARD_HI, 'line': LINE, 't
           'button': '#241919', 'button_hi': '#351b1d'}
 # Sidebar icons (Segoe Fluent Icons on Windows 11, Segoe MDL2 Assets on Windows 10).
 NAV_ICONS = {'play': '\ue768', 'graphics': '\ue7f4', 'performance': '\ue9d9', 'game': '\ue7fc',
-             'advanced': '\ue713'}
+             'fixes': '\ue90f', 'cheats': '\ue945', 'trophies': '\ue734', 'advanced': '\ue713'}
+TROPHY_COLORS = {'P': '#9fd0f5', 'G': GOLD, 'S': '#cfd3da', 'B': '#cf8548'}
 RUST, RUST_HI = GOLD, GOLD_HI
 
 
 class Launcher:
     def __init__(self, root, tk, ttk, filedialog, messagebox):
+        global UI_LANGUAGE
         self.tk, self.ttk, self.filedialog, self.messagebox = tk, ttk, filedialog, messagebox
         self.root = root
-        self.app = {**APP_DEFAULTS, **load_json(CONFIG_FILE, {})}
+        saved_settings = load_json(CONFIG_FILE, {})
+        self.app = {**APP_DEFAULTS, **saved_settings}
+        # Keep the existing readback choice when upgrading profiles from the earlier UI label.
+        if 'brightness_flicker_fix' not in saved_settings and 'small_buffer_readback' in saved_settings:
+            self.app['brightness_flicker_fix'] = saved_settings['small_buffer_readback']
+        UI_LANGUAGE = uncharted_i18n.language_code(self.app.get('ui_language', ''))
+        self.configure_art()
         apply_ini_settings(self.app)
         self.shared_ini_baseline = {field: self.app.get(field) for field in SHARED_INI_FIELDS}
         self.vars = {}
@@ -732,6 +932,7 @@ class Launcher:
         self.nav, self.nav_pills, self.nav_icons, self.nav_marks, self.current_page = {}, {}, {}, {}, None
         for name, title in (('play', _('Home')), ('graphics', _('Graphics')),
                             ('performance', _('Performance')), ('game', _('Game')),
+                            ('fixes', _('Fixes')), ('cheats', _('Cheats')), ('trophies', _('Trophies')),
                             ('advanced', _('Advanced'))):
             row = tk.Frame(side, bg=BG, cursor='hand2')
             row.pack(fill='x', padx=(0, 12), pady=2)
@@ -788,8 +989,11 @@ class Launcher:
         self.root.bind_class('TCombobox', '<MouseWheel>', self.on_wheel)
         self.build_play()
         self.build_game()
+        self.build_cheats()
+        self.build_trophies()
         self.build_display()
         self.build_performance()
+        self.build_fixes()
         self.build_controls()
         self.build_advanced()
         self.build_log()
@@ -830,13 +1034,200 @@ class Launcher:
         if name == 'play':
             self.refresh()
 
+    def image_path(self, title, current=''):
+        """Choose and validate a local image."""
+        initial = Path(current).expanduser().parent if current else PORT_DIR
+        if not initial.is_dir():
+            initial = PORT_DIR if PORT_DIR.is_dir() else Path.cwd()
+        chosen = self.filedialog.askopenfilename(
+            title=title, initialdir=str(initial),
+            filetypes=[(_('Image files'), '*.png *.jpg *.jpeg *.webp *.ico'), (_('All files'), '*.*')])
+        if not chosen:
+            return ''
+        try:
+            from PIL import Image
+            with Image.open(chosen) as image:
+                image.verify()
+        except (OSError, ValueError) as error:
+            self.messagebox.showerror(NAME, _('This image could not be opened: {}').format(error))
+            return ''
+        return str(Path(chosen))
+
+    def enable_image_drop(self, widget, callback):
+        """Accept Explorer drops if tkinterdnd2 is available; clicking still works without it."""
+        try:
+            from tkinterdnd2 import DND_FILES
+            widget.drop_target_register(DND_FILES)
+            widget.dnd_bind('<<Drop>>', lambda event: callback(self.root.tk.splitlist(event.data)[0]))
+        except (ImportError, self.tk.TclError, AttributeError, IndexError):
+            pass
+
+    def edit_artwork(self):
+        window = self.tk.Toplevel(self.root)
+        window.title(_('Edit artwork'))
+        window.configure(bg=PANEL)
+        window.transient(self.root)
+        window.grab_set()
+        shell = self.tk.Frame(window, bg=PANEL)
+        shell.pack(fill='both', padx=self.px(22), pady=self.px(18))
+        self.tk.Label(shell, text=_('Choose an image to edit'), bg=PANEL, fg=TEXT,
+                      font=self.font_title).pack(anchor='w', pady=(0, self.px(12)))
+        choices = [('art_banner', _('Collection banner'), (1600, 450), 'banner')]
+        choices += [(f'art_{key}', _(title), (600, 900), key)
+                    for key, title, _subtitle, _exe in GAMES]
+        for key, title, size, crop_key in choices:
+            self.pill(shell, title, lambda k=key, t=title, s=size, c=crop_key: (
+                window.destroy(), self.edit_launcher_art(k, t, s, c)),
+                background=PANEL, padding=(16, 8)).pack(fill='x', pady=3)
+        self.pill(shell, _('Cancel'), window.destroy, kind='ghost', background=PANEL).pack(
+            anchor='e', pady=(self.px(10), 0))
+        window.bind('<Escape>', lambda _event: window.destroy())
+
+    def edit_art(self, key, title, size, crop_key, initial_path=None, initial_crop=None):
+        """Preview, position and save one local image without copying it into the project."""
+        from PIL import Image, ImageTk
+        import uncharted_art
+
+        window = self.tk.Toplevel(self.root)
+        window.title(title)
+        window.configure(bg=PANEL)
+        window.transient(self.root)
+        window.grab_set()
+        window.resizable(False, False)
+        path = self.tk.StringVar(value=self.app.get(key, '') if initial_path is None else initial_path)
+        saved = (self.app.setdefault('art_crops', {}).get(crop_key, {})
+                 if initial_crop is None else initial_crop)
+        result = {'value': None}
+        zoom = self.tk.DoubleVar(value=float(saved.get('zoom', 1.0)))
+        focus_x = self.tk.DoubleVar(value=float(saved.get('x', 0.5)))
+        focus_y = self.tk.DoubleVar(value=float(saved.get('y', 0.5)))
+        preview_w = self.px(560)
+        preview_h = max(self.px(180), round(preview_w * size[1] / size[0]))
+        if preview_h > self.px(390):
+            preview_h = self.px(390)
+            preview_w = round(preview_h * size[0] / size[1])
+        shell = self.tk.Frame(window, bg=PANEL)
+        shell.pack(padx=self.px(24), pady=self.px(22))
+        self.tk.Label(shell, text=title, bg=PANEL, fg=TEXT, font=self.font_title).pack(anchor='w')
+        self.tk.Label(shell, text=_('Choose an image, then adjust its crop.'), bg=PANEL, fg=MUTED,
+                      font=self.font_ui).pack(anchor='w', pady=(2, self.px(12)))
+        canvas = self.tk.Canvas(shell, width=preview_w, height=preview_h, bg=BG, highlightthickness=2,
+                                highlightbackground=GOLD_DIM, bd=0, cursor='hand2')
+        canvas.pack()
+        preview = {'photo': None}
+
+        def redraw(*_args):
+            canvas.delete('all')
+            try:
+                with Image.open(path.get()) as source:
+                    crop = {'zoom': zoom.get(), 'x': focus_x.get(), 'y': focus_y.get()}
+                    image = uncharted_art.crop_image(source.convert('RGB'), (preview_w, preview_h), crop)
+                preview['photo'] = ImageTk.PhotoImage(image)
+                canvas.create_image(0, 0, image=preview['photo'], anchor='nw')
+            except (OSError, ValueError, self.tk.TclError):
+                preview['photo'] = None
+                canvas.create_text(preview_w // 2, preview_h // 2, text=_('Choose image'), fill=MUTED,
+                                   font=self.font_ui_md)
+            canvas.create_rectangle(1, 1, preview_w - 2, preview_h - 2, outline=GOLD, width=2)
+
+        def choose(candidate=''):
+            chosen = candidate or self.image_path(title, path.get())
+            if chosen:
+                try:
+                    with Image.open(chosen) as image:
+                        image.verify()
+                except (OSError, ValueError) as error:
+                    self.messagebox.showerror(NAME, _('This image could not be opened: {}').format(error))
+                    return
+                path.set(str(Path(chosen)))
+                redraw()
+
+        controls = self.tk.Frame(shell, bg=PANEL)
+        controls.pack(fill='x', pady=(self.px(14), 0))
+        for row, (label, variable, start, end, step) in enumerate((
+                (_('Zoom'), zoom, 1.0, 3.0, 0.01), (_('Horizontal position'), focus_x, 0.0, 1.0, 0.01),
+                (_('Vertical position'), focus_y, 0.0, 1.0, 0.01))):
+            self.tk.Label(controls, text=label, bg=PANEL, fg=TEXT, font=self.font_ui,
+                          width=20, anchor='w').grid(row=row, column=0, sticky='w', pady=2)
+            scale = self.tk.Scale(controls, variable=variable, from_=start, to=end, resolution=step,
+                                  orient='horizontal', showvalue=False, length=self.px(380), bg=PANEL,
+                                  fg=TEXT, troughcolor=CARD_HI, activebackground=GOLD, highlightthickness=0,
+                                  command=redraw)
+            scale.grid(row=row, column=1, sticky='ew', pady=2)
+        buttons = self.tk.Frame(shell, bg=PANEL)
+        buttons.pack(fill='x', pady=(self.px(16), 0))
+        self.pill(buttons, _('Choose image'), choose, background=PANEL).pack(side='left')
+
+        def restore():
+            path.set('')
+            zoom.set(1.0)
+            focus_x.set(0.5)
+            focus_y.set(0.5)
+            redraw()
+
+        self.pill(buttons, _('Restore'), restore, kind='ghost', background=PANEL).pack(side='left', padx=(6, 0))
+        self.pill(buttons, _('Cancel'), window.destroy, kind='ghost', background=PANEL).pack(side='right')
+
+        def save():
+            result['value'] = (path.get(), {'zoom': zoom.get(), 'x': focus_x.get(), 'y': focus_y.get()})
+            window.destroy()
+
+        self.pill(buttons, _('Save changes'), save, kind='primary', background=PANEL).pack(side='right', padx=(0, 6))
+        canvas.bind('<Button-1>', lambda _event: choose())
+        self.enable_image_drop(canvas, choose)
+        for variable in (path, zoom, focus_x, focus_y):
+            variable.trace_add('write', redraw)
+        redraw()
+        window.bind('<Escape>', lambda _event: window.destroy())
+        window.wait_window()
+        return result['value']
+
+    def edit_launcher_art(self, key, title, size, crop_key, initial_path=None):
+        result = self.edit_art(key, title, size, crop_key, initial_path=initial_path)
+        if not result:
+            return
+        self.app[key], self.app.setdefault('art_crops', {})[crop_key] = result
+        self.change_art()
+
+    def configure_art(self):
+        try:
+            import uncharted_art
+            uncharted_art.set_custom_art({
+                'collection_banner.jpg': self.app.get('art_banner', ''),
+                'u1.jpg': self.app.get('art_u1', ''),
+                'u2.jpg': self.app.get('art_u2', ''),
+                'u3.jpg': self.app.get('art_u3', ''),
+            }, {
+                'collection_banner.jpg': self.app.get('art_crops', {}).get('banner', {}),
+                'u1.jpg': self.app.get('art_crops', {}).get('u1', {}),
+                'u2.jpg': self.app.get('art_crops', {}).get('u2', {}),
+                'u3.jpg': self.app.get('art_crops', {}).get('u3', {}),
+            })
+        except (ImportError, AttributeError):
+            pass
+
+    def quick_art(self, key, crop_key, path):
+        self.edit_launcher_art(key, _('Collection banner') if key == 'art_banner' else _('Change image'),
+                               (1600, 450) if key == 'art_banner' else (600, 900), crop_key, str(Path(path)))
+
+    def change_art(self):
+        self.collect()
+        self.configure_art()
+        self.banner_key = self.banner_scaled = None
+        self.card_images = {}
+        self.refresh()
+
     def build_play(self):
         tk, ttk = self.tk, self.ttk
         page = tk.Frame(self.content, bg=SURFACE)
         self.pages['play'] = page
+        self.cards, self.card_images = {}, {}
         self.hero = tk.Canvas(page, height=self.px(260), bg=SURFACE, highlightthickness=0, bd=0)
         self.hero.pack(fill='x')
         self.hero.bind('<Configure>', self._sync_hero_height)
+        self.hero.bind('<Button-1>', lambda _event: self.edit_launcher_art(
+            'art_banner', _('Collection banner'), (1600, 450), 'banner'))
+        self.enable_image_drop(self.hero, lambda path: self.quick_art('art_banner', 'banner', path))
         shell = ttk.Frame(page, padding=(self.px(28), self.px(14), self.px(28), self.px(12)))
         shell.pack(fill='both', expand=True)
         ttk.Label(shell, text=_('Quick settings').upper(), style='Section.TLabel').grid(
@@ -948,7 +1339,7 @@ class Launcher:
         w, h = max(c.winfo_width(), 400), int(c['height'])
         start = self.var('start').get()
         title, subtitle = next((t, sub) for k, t, sub, _e in GAMES if k == start)
-        game_dir = self.var('game_dir').get()
+        game_dir = str(self.var(f'game_dir_{start}').get() or '').strip() or self.var('game_dir').get()
         key = (w, h, start, game_dir)
         if self.banner_key != key:
             self.banner_key = key
@@ -1029,11 +1420,20 @@ class Launcher:
                     on_change=self.refresh)
         self.folder(f, 'user_dir', _('Saves folder'), _('Where saves and the shader cache are kept'),
                     _('Empty: the user folder next to the launcher.'))
+        self.section(f, _('Separate game folders'))
+        self.note(f, _('Use these only when the games are dumped separately. Each selected folder is used '
+                       'for that game; empty paths use the collection folder above.'), top=0)
+        for key, title, _subtitle, _exe in GAMES:
+            self.folder(f, f'game_dir_{key}', _(title), _('Choose the {} folder').format(_(title)),
+                        _('Empty: use the collection folder.'), on_change=self.refresh)
         self.section(f, _('Console'))
         self.row(f, _('Language'), self.choice(f, 'language', LANGUAGES, 30),
                  _('The language the PS4 would be set to; the games use it for text and speech.'))
         name = self.ttk.Entry(f, textvariable=self.var('player_name'), width=30)
         self.row(f, _('Player name'), name, _('Shown where the game uses the PSN name.'))
+        self.check(f, 'skip_friends_notice', _('Skip the friends’ stats notice'),
+                   _('Continue and New Game go straight into the game. This uses a local player name; '
+                     'nothing goes online.'))
 
     def build_display(self):
         f = self.page('graphics', _('Graphics'), _('Resolution, image quality and presentation.'))
@@ -1051,13 +1451,24 @@ class Launcher:
         self.row(f, _('Anti-aliasing'), self.choice(f, 'anti_aliasing', modes, 34),
                  _('Temporal anti-aliasing at the games\' 1920 × 1080, with their own motion vectors: '
                    'smoother edges and less shimmering than the games\' own. DLSS needs a GeForce RTX; '
-                   'FSR 4 runs best on a Radeon RX 7000/9000 or a GeForce RTX 40/50.'))
+                   'FSR 4 runs best on a Radeon RX 7000/9000 or a GeForce RTX 40/50. '
+                   'Intel XeSS appears when its runtime is installed.'))
         sharpness_options = list(AA_SHARPNESS)
         current_sharpness = str(self.app.get('aa_sharpness', '0.2'))
         if current_sharpness not in {value for value, _label in sharpness_options}:
             sharpness_options.append((current_sharpness, _('Custom ({})').format(current_sharpness)))
-        self.row(f, _('Anti-aliasing sharpness'), self.choice(f, 'aa_sharpness', sharpness_options, 34))
+        self.row(f, _('Anti-aliasing sharpness'), self.choice(f, 'aa_sharpness', sharpness_options, 34),
+                 _('Off disables sharpening. Low/Medium/High enables it for DLSS, FSR and TAA; XeSS '
+                   'uses the port sharpening pass because its Vulkan API has no sharpness control.'))
         self.check(f, 'show_fps', _('Show the FPS counter'))
+        self.section(f, _('Temporal stability'))
+        self.check(f, 'jitter', _('Subpixel jitter'),
+                   _('Used by DLSS, XeSS, FSR 3/4 and TAA. It gives temporal reconstruction fine detail; '
+                     'turn it off only to compare shimmer or softness.'))
+        self.check(f, 'fsr4_invert_jitter', _('Invert FSR 4 jitter sign'),
+                   _('If FSR 4 makes the scene shimmer or appear to shake, toggle this and compare.'))
+        self.check(f, 'dlss_xess_invert_jitter', _('Invert DLSS / XeSS jitter sign'),
+                   _('Only for DLSS or XeSS shimmer/shaking. Subpixel jitter must be on for this to have an effect.'))
 
     def build_performance(self):
         f = self.page('performance', _('Performance'), _('Frame pacing, frame generation and speed options.'))
@@ -1083,6 +1494,71 @@ class Launcher:
         self.row(f, _('Multiplier'), self.choice(f, 'frame_gen_multiplier', FRAME_GEN_MULTIPLIERS, 34),
                  _('FSR 3 makes one frame (2×). DLSS makes up to three on a GeForce RTX 50 (4×), '
                    'one on an RTX 40.'))
+        self.row(f, _('Low latency'), self.choice(f, 'low_latency', LOW_LATENCY, 34),
+                 _('NVIDIA Reflex on GeForce cards or AMD Anti-Lag 2 on supported Radeon drivers. '
+                   'It reduces input delay by timing controller reads with GPU work; it does not '
+                   'increase FPS.'))
+
+    def build_fixes(self):
+        f = self.page('fixes', _('Fixes'), _('Targeted fixes for game-specific rendering and performance issues.'))
+        self.note(f, _('Automatic selects each fix only for the games and hardware where it helps. '
+                       'Change a setting when you see its specific problem.'), top=0)
+        self.section(f, _('Visual effects'))
+        self.row(f, _('Depth of field'),
+                 self.choice(f, 'depth_of_field', FIX_TOGGLE, 34),
+                 _('Automatic or On keeps the game’s original depth-of-field blur. Off removes it in '
+                   'Uncharted 2 and 3. This choice takes effect when the game starts.'))
+        self.section(f, _('Uncharted 2'))
+        self.row(f, _('Exact GPU results'),
+                 self.choice(f, 'u2_exact_gpu_results', FIX_TOGGLE, 34),
+                 _('Reads GPU-written results back for explosions, vehicle damage and the chapter 21 convoy. '
+                   'Automatic enables it for Uncharted 2; exact synchronous readback can cost speed in busy scenes.'))
+        self.row(f, _('Mesh raycaster copies'),
+                 self.choice(f, 'u2_mesh_raycaster_copies', FIX_TOGGLE, 34),
+                 _('Copies raycaster results back after checkpoints. Automatic enables it for Uncharted 1 and 2; '
+                   'it can cost FPS above 60 and is disabled for Uncharted 3.'))
+        self.row(f, _('Aim and turret focus'),
+                 self.choice(f, 'aim_turret_focus', FIX_TOGGLE, 34),
+                 _('Reads back the tiny focus-depth result so enemies stay in focus while aiming. '
+                   'Automatic enables it for Uncharted 2 and 3.'))
+        self.row(f, _('Brightness flicker fix'),
+                 self.choice(f, 'brightness_flicker_fix', FIX_TOGGLE, 34),
+                 _('Copies small GPU results back without waiting. Fixes black or untextured weapons and stuck '
+                   'brightness. Automatic enables it for Uncharted 2 and 3. Sunlight and menu exposure use a '
+                   'separate game-specific shader correction.'))
+        self.section(f, _('Uncharted 3'))
+        self.row(f, _('Pipeline scalar-copy dispatches'),
+                 self.choice(f, 'u3_scalar_copy_pipeline', FIX_TOGGLE, 34),
+                 _('Queues frequent scalar-copy compute dispatches on the ordered draw recorder to avoid a '
+                   'wait at every dispatch. Automatic enables this experimental option for Uncharted 3 only. '
+                   'Turn it Off if characters, weapons or effects become incorrect.'))
+        self.row(f, _('Sinking characters fix'),
+                 self.choice(f, 'u3_sinking_fix', FIX_TOGGLE, 34),
+                 _('Publishes Uncharted 3 raycaster results before characters read them. Automatic waits only for '
+                   'the character raycaster copies. On also waits for all small GPU results and can lower FPS '
+                   'more in busy scenes.'))
+        self.section(f, _('Performance and compatibility'))
+        self.row(f, _('Small video memory mode'),
+                 self.choice(f, 'small_video_memory_mode', FIX_TOGGLE, 34),
+                 _('Uses the lower-memory allocation path. Automatic enables it on cards up to 8 GiB; '
+                   'larger cards use the faster legacy path.'))
+        self.row(f, _('Idle game workers sleep'),
+                 self.choice(f, 'idle_worker_sleep', FIX_TOGGLE, 34),
+                 _('Lets idle game workers sleep instead of spinning. Automatic enables it on CPUs with up to '
+                   '12 hardware threads; on larger CPUs it can cost about 8% in busy scenes.'))
+        self.row(f, _('PS4 thread priorities'),
+                 self.choice(f, 'ps4_thread_priorities', FIX_TOGGLE, 34),
+                 _('Applies the priority levels used by PS4 game threads. Automatic leaves this off; '
+                   'the four-core job wait fix handles the crash this setting previously worked around.'))
+        self.section(f, _('Additional targeted fixes'))
+        self.row(f, _('Stop the U2 convoy truck sinking after bumps'),
+                 self.choice(f, 'u2_convoy_fix', FIX_TOGGLE, 34),
+                 _('Masks an uninitialised animation flag in the U2 convoy bump animation. '
+                   'Automatic applies it only to the supported Uncharted 2 executable.'))
+        self.row(f, _('U3 weapon table synchronization'),
+                 self.choice(f, 'weapon_table_sync', FIX_TOGGLE, 34),
+                 _('Waits only when a weapon material-table read overlaps a queued table copy. '
+                   'Automatic keeps the targeted U3 fix enabled; broader synchronization stays separate.'))
 
     def build_controls(self):
         f = self.game_inner
@@ -1141,10 +1617,22 @@ class Launcher:
             var.trace_add('write', lambda *_a, b=box, v=var: b.current(values.index(v.get())))
             self.row(f, _(title), box)
         self.check(f, 'pad_invert_y', _('Invert the right stick vertically'))
+        self.section(f, _('Button pictures'))
+        self.row(f, _('Show in the game'), self.choice(f, 'button_prompts', [
+            ('auto', _('Automatic (follows the device you used last)')),
+            ('keyboard', _('Keyboard and mouse keys')), ('xbox', _('Xbox buttons')),
+            ('0', _('PlayStation buttons (the game’s own)'))], 34),
+            _('Automatic follows your last input: keys/mouse, Xbox-style, or PlayStation buttons.'))
         card = self.target(f)
         holder = self.tk.Frame(card, bg=CARD)
         holder.grid(row=self.next_row(card), column=0, columnspan=2, sticky='w', pady=(12, 0))
         self.pill(holder, _('Default controller buttons'), self.reset_pad).pack(side='left')
+        self.section(f, _('Vibration'))
+        self.check(f, 'pad_vibration', _('Controller vibration'))
+        from uncharted_widgets import Slider
+        self.row(f, _('Vibration intensity'),
+                 Slider(self.tk, self.target(f), self.var('pad_vibration_strength'), 0, 100, 5,
+                        COLORS, self.px, self.font_ui_md, fmt='{:.0f}%', width=300))
 
     def key_list(self, action):
         value = (self.app.get('key_bindings') or {}).get(action, DEFAULT_KEYS[action])
@@ -1236,9 +1724,30 @@ class Launcher:
 
     def build_advanced(self):
         f = self.page('advanced', _('Advanced'), _('Maintenance and options for testing.'))
+        self.section(f, _('Launcher language'), top=2)
+        language = self.choice(f, 'ui_language', uncharted_i18n.LANGUAGES, 24)
+        self.row(f, _('Interface language'), language,
+                 _('This changes only the launcher. The game language is selected on the Game page.'))
+        self.var('ui_language').trace_add('write', lambda *_args: self.root.after_idle(self.change_ui_language))
         self.check(f, 'close_on_play', _('Close the launcher when the game starts'))
         extra = self.ttk.Entry(f, textvariable=self.var('extra_env'), width=60)
         self.row(f, _('Environment'), extra, _('Extra variables for the game, NAME=value separated by spaces.'))
+        self.section(f, _('Uncharted 2 and 3 image quality'))
+        self.check(f, 'full_res_textures', _('Full resolution textures'),
+                   _('Keeps the game’s full-size textures instead of streaming lower-resolution versions first. '
+                     'Uses more video memory and may cost about 1% performance. Requires update 1.02.'))
+        self.check(f, 'hires_shadows', _('Hi-res lamp and flashlight shadows'),
+                   _('Uses the game’s larger local shadow map for lamps and the flashlight. Sharper edges; '
+                     'requires update 1.02.'))
+        self.section(f, _('Texture flicker A/B tests'))
+        self.check(f, 'disable_gpu_texture_alias_refresh',
+                   _('Disable GPU buffer-to-texture refresh (test)'),
+                   _('Temporarily bypasses GPU-write texture alias refresh to compare flicker. '
+                     'Default is enabled; disabling it can leave cached textures stale.'))
+        self.check(f, 'disable_transition_cleanup',
+                   _('Disable scene-transition texture cleanup (test)'),
+                   _('Temporarily keeps cached scene images across transitions to compare flicker. '
+                     'Default cleanup is enabled; disabling it can retain old scene resources.'))
         self.section(f, _('Shader cache'))
         self.note(f, _('Compiled shaders are kept so the game does not stutter again. Clear the cache only '
                        'when the picture is broken after an update.'), top=2)
@@ -1250,12 +1759,227 @@ class Launcher:
                   lambda: self.open_path(self.var('user_dir').get(), 'user_dir')).pack(side='left', padx=(8, 0))
         self.section(f, _('Diagnostics'))
         self.note(f, _('Runtime output and errors are available in the log.'), top=2)
+        self.check(f, 'frame_stats', _('Detailed frame diagnostics'),
+                   _('Logs renderer, draw preparation, and wait timing for troubleshooting stutter. Adds diagnostic work.'))
         holder = self.tk.Frame(self.target(f), bg=CARD)
         holder.grid(row=self.next_row(self.target(f)), column=0, columnspan=2, sticky='w', pady=(12, 0))
         self.pill(holder, _('Open log'), lambda: self.show('log')).pack(side='left')
+        self.section(f, _('Launcher appearance'))
+        self.row(f, _('Desktop shortcut name'), self.ttk.Entry(f, textvariable=self.var('shortcut_name'), width=44),
+                 _('Changes the name of the shortcut created from Home.'))
+
+        def choose_image(variable, title):
+            chosen = self.image_path(title, variable.get())
+            if chosen:
+                variable.set(chosen)
+
+        icon_row = self.tk.Frame(self.target(f), bg=CARD)
+        self.ttk.Entry(icon_row, textvariable=self.var('shortcut_icon'), width=44).pack(side='left')
+        self.pill(icon_row, _('Choose…'), lambda: choose_image(self.var('shortcut_icon'), _('Shortcut icon')),
+                  padding=(12, 6)).pack(side='left', padx=(8, 0))
+        self.pill(icon_row, _('Clear'), lambda: self.var('shortcut_icon').set(''), kind='ghost',
+                  padding=(12, 6)).pack(side='left', padx=(6, 0))
+        self.row(f, _('Shortcut icon'), icon_row, _('Optional PNG, JPEG, WebP, or ICO file.'))
+
+        art_row = self.tk.Frame(self.target(f), bg=CARD)
+        self.ttk.Entry(art_row, textvariable=self.var('steam_art'), width=44).pack(side='left')
+        self.pill(art_row, _('Choose…'), lambda: choose_image(self.var('steam_art'), _('Steam library image')),
+                  padding=(12, 6)).pack(side='left', padx=(8, 0))
+        self.pill(art_row, _('Clear'), lambda: self.var('steam_art').set(''), kind='ghost',
+                  padding=(12, 6)).pack(side='left', padx=(6, 0))
+        self.row(f, _('Steam library artwork'), art_row,
+                 _('Optional image for the Steam cover and header; empty uses your game dump art.'))
         self.section(f, _('Credits'))
         self.note(f, _('Customized by Manohar Padul (Mindro). The Windows port is based on SuperMedo’s '
                        'Uncharted PC project; third-party notices are in the bundled licenses.'), top=2)
+
+    def build_cheats(self):
+        f = self.page('cheats', _('Cheats'),
+                      _('Optional health and ammunition cheats. Changes apply the next time the game starts.'))
+        self.note(f, _('Cheats are applied only to known, verified game builds. Other versions are left untouched.'),
+                  top=2)
+        for game, title, subtitle, _exe in GAMES:
+            self.section(f, f'{title} · {subtitle}')
+            self.check(f, f'{game}_infinite_health', _('Infinite Health'))
+            self.check(f, f'{game}_infinite_ammo', _('Infinite Ammo'))
+
+    def build_trophies(self):
+        tk = self.tk
+        f = self.page('trophies', _('Trophies'),
+                      _('The games’ trophy lists and locally earned progress.'))
+        self.trophy_game = self.app.get('trophy_game', 'u1')
+        if self.trophy_game not in {g[0] for g in GAMES}:
+            self.trophy_game = GAMES[0][0]
+        self.trophy_filter = 'all'
+        self.trophy_icons, self.trophy_state, self.trophy_info = {}, None, {}
+        self.trophy_source = None
+        bar = tk.Frame(f, bg=SURFACE)
+        bar.grid(row=self.next_row(f), column=0, columnspan=2, sticky='we', pady=(0, self.px(10)))
+        self.trophy_tabs = {}
+        for key, title, _sub, _exe in GAMES:
+            button = self.pill(bar, title, lambda k=key: self.set_trophy_game(k), background=SURFACE,
+                               padding=(16, 7))
+            button.pack(side='left', padx=(0, 8))
+            self.trophy_tabs[key] = button
+        self.trophy_filters = {}
+        for name, title in (('locked', _('Locked')), ('earned', _('Earned')), ('all', _('All'))):
+            button = self.pill(bar, title, lambda n=name: self.set_trophy_filter(n), background=SURFACE,
+                               padding=(14, 7))
+            button.pack(side='right', padx=(8, 0))
+            self.trophy_filters[name] = button
+        self.trophy_summary = tk.Label(f, text='', bg=SURFACE, fg=MUTED, font=self.font_ui, anchor='w',
+                                       justify='left')
+        self.trophy_summary.grid(row=self.next_row(f), column=0, columnspan=2, sticky='we', pady=(0, self.px(10)))
+        self.trophy_body = tk.Frame(f, bg=SURFACE)
+        self.trophy_body.grid(row=self.next_row(f), column=0, columnspan=2, sticky='we')
+        self.root.after(1500, self.poll_trophies)
+
+    def trophy_user_dir(self):
+        return Path(self.var('user_dir').get().strip() or DATA_DIR / 'user')
+
+    def trophy_info_for(self, key):
+        game_dir = game_folder({
+            'game_dir': self.var('game_dir').get(),
+            **{f'game_dir_{game}': self.var(f'game_dir_{game}').get() for game, *_rest in GAMES},
+        }, key)
+        if not game_dir:
+            return None
+        folder = Path(game_dir)
+        own = bool(self.var(f'game_dir_{key}').get().strip())
+        executable = next(exe for k, _title, _subtitle, exe in GAMES if k == key)
+        out = DATA_DIR / 'out' / Path(executable).stem.split('-')[0] / 'trophy'
+        language = str(self.var('language').get() or '1')
+        try:
+            trophies.prepare(folder, key, out, int(language) if language.isdigit() else 1, own)
+        except Exception:
+            return None
+        info = trophies.read_cache(out)
+        if info:
+            info['folder'] = out
+        return info
+
+    def trophy_icon(self, info, number, size, earned):
+        key = (info['npcommid'], number, size, earned)
+        if key not in self.trophy_icons:
+            image = None
+            try:
+                from PIL import Image, ImageEnhance, ImageTk
+                with Image.open(info['folder'] / f'TROP{number:03d}.PNG') as source:
+                    icon = source.convert('RGBA').resize((size, size), Image.LANCZOS)
+                if not earned:
+                    icon = ImageEnhance.Brightness(ImageEnhance.Color(icon).enhance(0.15)).enhance(0.55)
+                image = ImageTk.PhotoImage(icon)
+            except (ImportError, OSError):
+                pass
+            self.trophy_icons[key] = image
+        return self.trophy_icons[key]
+
+    @staticmethod
+    def mark_pill(button, active):
+        kind = 'primary' if active else 'secondary'
+        if button.kind != kind:
+            button.kind = kind
+            button.draw()
+
+    def set_trophy_game(self, key):
+        self.trophy_game, self.trophy_state = key, None
+        self.app['trophy_game'] = key
+        self.render_trophies()
+
+    def set_trophy_filter(self, name):
+        self.trophy_filter, self.trophy_state = name, None
+        self.render_trophies()
+
+    def render_trophies(self, force=False):
+        key = self.trophy_game
+        source = (self.var('game_dir').get().strip(), self.var(f'game_dir_{key}').get().strip(),
+                  self.var('language').get())
+        if source != self.trophy_source:
+            self.trophy_source = source
+            self.trophy_info.clear()
+            self.trophy_state = None
+        info = self.trophy_info.get(key)
+        if info is None or force:
+            info = self.trophy_info[key] = self.trophy_info_for(key) or False
+        unlocked = trophies.read_unlocks(self.trophy_user_dir(), info['npcommid']) if info else {}
+        state = (key, self.trophy_filter, tuple(sorted(unlocked.items())), bool(info))
+        for game, button in self.trophy_tabs.items():
+            self.mark_pill(button, game == key)
+        for name, button in self.trophy_filters.items():
+            self.mark_pill(button, name == self.trophy_filter)
+        if state == self.trophy_state:
+            return
+        self.trophy_state = state
+        for child in self.trophy_body.winfo_children():
+            child.destroy()
+        if not info:
+            self.trophy_summary.configure(text='')
+            self.note(self.trophy_body, _('No trophy pack was found for this game folder.'), top=8)
+            return
+        progress = trophies.progress(info, unlocked)
+        grades = '   '.join(f"{_(trophies.GRADE_NAMES[g])} {progress['earned'][g]}/{progress['total'][g]}"
+                            for g in 'PGSB' if progress['total'][g])
+        self.trophy_summary.configure(
+            text=f"{info['title']}\n{progress['count']} of {len(info['trophies'])} earned · "
+                 f"{progress['percent']}%   ·   {grades}")
+        shown, size = 0, self.px(52)
+        for number, grade, hidden, name, detail in info['trophies']:
+            when = unlocked.get(number)
+            if self.trophy_filter == 'earned' and when is None or self.trophy_filter == 'locked' and when is not None:
+                continue
+            shown += 1
+            if hidden and when is None:
+                name, detail = _('Hidden trophy'), _('Keep playing to find out how to earn it.')
+            card = self.tk.Frame(self.trophy_body, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+            card.pack(fill='x', pady=(0, 6))
+            icon = self.trophy_icon(info, number, size, when is not None)
+            if icon:
+                self.tk.Label(card, image=icon, bg=CARD).pack(side='left', padx=(10, 12), pady=8)
+            side = self.tk.Frame(card, bg=CARD)
+            side.pack(side='right', padx=(10, 16))
+            color = TROPHY_COLORS.get(grade, MUTED) if when is not None else MUTED
+            self.tk.Label(side, text=_(trophies.GRADE_NAMES.get(grade, 'Bronze')), bg=CARD, fg=color,
+                          font=('Segoe UI Semibold', 9)).pack(anchor='e')
+            date = time.strftime('%d %b %Y', time.localtime(when)) if when is not None else _('Locked')
+            self.tk.Label(side, text=date, bg=CARD, fg=MUTED, font=self.font_ui_sm).pack(anchor='e', pady=(2, 0))
+            middle = self.tk.Frame(card, bg=CARD)
+            middle.pack(side='left', fill='x', expand=True, pady=8)
+            self.tk.Label(middle, text=name, bg=CARD, fg=TEXT if when is not None else MUTED,
+                          anchor='w', font=self.font_ui_md).pack(anchor='w')
+            self.tk.Label(middle, text=detail, bg=CARD, fg=MUTED, font=self.font_ui_sm, justify='left',
+                          anchor='w', wraplength=self.px(520)).pack(anchor='w', pady=(1, 0))
+        if not shown:
+            self.note(self.trophy_body, _('Nothing matches this filter.'), top=8)
+
+    def poll_trophies(self):
+        if self.current_page == 'trophies':
+            try:
+                self.render_trophies()
+            except Exception:
+                pass
+        self.root.after(1500, self.poll_trophies)
+
+    def change_ui_language(self):
+        global UI_LANGUAGE
+        selected = self.var('ui_language').get()
+        language = uncharted_i18n.language_code(selected)
+        if language == UI_LANGUAGE:
+            return
+        page = self.current_page or 'play'
+        self.collect()
+        UI_LANGUAGE = language
+        self.release_capture()
+        self.root.unbind_all('<MouseWheel>')
+        self.root.unbind_class('TCombobox', '<MouseWheel>')
+        for child in self.root.winfo_children():
+            child.destroy()
+        self.vars = {}
+        self.build()
+        self.show(page)
+        self.refresh()
+        if self.process:
+            self.play_button.configure(state='disabled')
+            self.stop_button.configure(state='normal')
 
     def build_log(self):
         tk = self.tk
@@ -1281,22 +2005,35 @@ class Launcher:
 
     def refresh(self):
         """Game cards, the ready line and the status for the current choices."""
-        self.info = game_info(self.var('game_dir').get())
-        info = self.info
         start = self.var('start').get()
+        selected_folder = game_folder({
+            'game_dir': self.var('game_dir').get(),
+            **{f'game_dir_{key}': self.var(f'game_dir_{key}').get() for key, *_rest in GAMES},
+        }, start)
+        separate = bool(self.var(f'game_dir_{start}').get().strip())
+        selected = game_info(selected_folder, start if separate else None) if selected_folder else None
+        self.info = selected_game_info({
+            'game_dir': self.var('game_dir').get(),
+            **{f'game_dir_{key}': self.var(f'game_dir_{key}').get() for key, *_rest in GAMES},
+        }, start)
+        info = self.info
         for key in getattr(self, 'cards', {}):
             self.draw_card(key)
-        if not info:
+        if not selected:
             ready = _('Choose the game folder (the one with eboot.bin) on the Game page.')
         else:
-            missing = [title for key, title, _s, _e in GAMES if key not in info['games']]
-            ready = f"{info['title']} · {info['id']} · {_('version')} {info['version']}"
+            missing = [title for key, title, _s, _e in GAMES if key not in available_games({
+                'game_dir': self.var('game_dir').get(),
+                **{f'game_dir_{game}': self.var(f'game_dir_{game}').get() for game, *_rest in GAMES},
+            })]
+            ready = f"{selected['title']} · {selected['id']} · {_('version')} {selected['version']}"
             if missing:
                 ready += '\n' + _('Not in this folder: ') + ', '.join(missing)
         self.ready.configure(text=ready)
         if not self.process:
             title = next(t for k, t, _s, _e in GAMES if k == start)
-            self.status.configure(text=_('Ready: {}').format(title) if info else _('No game folder yet.'),
+            self.status.configure(text=_('Ready: {}').format(title) if selected and start in selected['games']
+                                  else _('No game folder yet.'),
                                   fg=MUTED)
         self.draw_hero()
 
@@ -1308,22 +2045,40 @@ class Launcher:
             self.app['pad_bindings'] = {a: v.get() for a, v in self.pad_vars.items()}
         ini_values = read_ini_values()
         ini_updates = {}
+
+        def ini_value(field, selected):
+            if field == 'depth_of_field' and selected == 'auto':
+                return '1'  # Automatic preserves the game's original DoF setting.
+            if field in {'show_fps', 'jitter', 'fsr4_invert_jitter', 'dlss_xess_invert_jitter'}:
+                return '1' if selected else '0'
+            return str(selected)
+
         for field, key in SHARED_INI_FIELDS.items():
             selected = self.app[field]
             if selected != self.shared_ini_baseline.get(field):
                 # The user changed this setting in the launcher since the previous Play/save.
-                ini_updates[key] = ('1' if selected else '0') if field == 'show_fps' else str(selected)
+                ini_updates[key] = ini_value(field, selected)
             elif key in ini_values:
                 # The game/overlay may have changed it while this launcher stayed open.
-                apply_ini_settings(self.app, {key: ini_values[key]})
+                synced_values = {key: ini_values[key]}
+                if field == 'aa_sharpness' and 'sharpen' in ini_values:
+                    synced_values['sharpen'] = ini_values['sharpen']
+                apply_ini_settings(self.app, synced_values)
                 selected = self.app[field]
                 if field in self.vars:
                     self.vars[field].set(selected)
             else:
                 # Seed a missing key from the current launcher choice so future in-game edits
                 # and subsequent launches have one persistent value to share.
-                ini_updates[key] = ('1' if selected else '0') if field == 'show_fps' else str(selected)
+                ini_updates[key] = ini_value(field, selected)
             self.shared_ini_baseline[field] = selected
+        temporal_modes = {'taa', 'fsr3', 'fsr4', 'fsr411', 'dlss', 'xess'}
+        try:
+            selected_sharpness = float(self.app.get('aa_sharpness') or 0)
+        except (TypeError, ValueError):
+            selected_sharpness = 0.0
+        ini_updates['sharpen'] = (
+            '1' if self.app.get('anti_aliasing') in temporal_modes and selected_sharpness > 0 else '0')
         write_ini_values(ini_updates)
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         CONFIG_FILE.write_text(json.dumps(self.app, indent=2) + '\n', encoding='utf-8')
@@ -1332,7 +2087,9 @@ class Launcher:
         if self.process:
             return
         self.collect()
-        info = game_info(self.app['game_dir'])
+        selected_folder = game_folder(self.app, self.app['start'])
+        has_separate = bool(str(self.app.get(f"game_dir_{self.app['start']}", '') or '').strip())
+        info = game_info(selected_folder, self.app['start'] if has_separate else None)
         if not info:
             self.messagebox.showerror(NAME, _('Choose the game folder with eboot.bin.'))
             self.show('game')
@@ -1453,17 +2210,31 @@ class Launcher:
         self.messagebox.showinfo(NAME, _('Shader cache cleared. The next start stutters for a while as it is rebuilt.'))
 
     def shortcut(self):
-        """Uncharted.lnk on the desktop."""
+        """Create the configured desktop shortcut."""
+        self.collect()
         if FROZEN:
             target, arguments, icon = sys.executable, '', f'{sys.executable},0'
         else:
             pythonw = Path(sys.executable).with_name('pythonw.exe')
             target = str(pythonw if pythonw.exists() else sys.executable)
             arguments, icon = Path(__file__).resolve(), PORT_DIR / 'launcher' / 'uncharted.ico'
-        script = ('$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath("Desktop")'
-                  '+"\\Uncharted.lnk");'
-                  f'$s.TargetPath="{target}";$s.WorkingDirectory="{PORT_DIR}";$s.IconLocation="{icon}";'
-                  + (f"$s.Arguments='\"{arguments}\"';" if arguments else '') + '$s.Save()')
+        custom_icon = self.app.get('shortcut_icon', '')
+        if custom_icon:
+            try:
+                from PIL import Image
+                CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+                icon = CONFIG_DIR / 'custom-shortcut.ico'
+                with Image.open(custom_icon) as image:
+                    image.convert('RGBA').save(icon, sizes=[(16, 16), (32, 32), (48, 48), (256, 256)])
+            except OSError as error:
+                self.messagebox.showerror(NAME, _('This image could not be opened: {}').format(error))
+                return
+        name = re.sub(r'[<>:"/\\|?*]', '', self.app.get('shortcut_name', '')).strip() or NAME
+        ps = lambda value: "'" + str(value).replace("'", "''") + "'"
+        script = ('$desktop=[Environment]::GetFolderPath("Desktop");'
+                  f'$s=(New-Object -ComObject WScript.Shell).CreateShortcut($desktop+{ps(chr(92) + name + ".lnk")});'
+                  f'$s.TargetPath={ps(target)};$s.WorkingDirectory={ps(PORT_DIR)};$s.IconLocation={ps(icon)};'
+                  + (f'$s.Arguments={ps(chr(34) + str(arguments) + chr(34))};' if arguments else '') + '$s.Save()')
         result = subprocess.run(['powershell', '-NoProfile', '-Command', script], capture_output=True,
                                 creationflags=NO_WINDOW)
         if result.returncode == 0:
@@ -1507,8 +2278,11 @@ class Launcher:
                 # Library pictures (cover, header, hero) from the box art of the player's game folder.
                 try:
                     import uncharted_art
-                    uncharted_art.steam_artwork(self.app['game_dir'], config / 'grid',
-                                                uncharted_steam.shortcut_id(f'"{exe}"', title))
+                    uncharted_art.steam_artwork(
+                        self.app['game_dir'], config / 'grid',
+                        uncharted_steam.shortcut_id(f'"{exe}"', title), self.app.get('steam_art', ''), {
+                            name: self.app.get('art_crops', {}).get(f'steam_{name}', {})
+                            for name in ('portrait', 'header', 'hero')})
                 except Exception:  # pictures are a nicety: the shortcut works without them
                     pass
         except (OSError, ValueError) as error:
@@ -1572,8 +2346,13 @@ def main():
     args = sys.argv[1:]
     if args and args[0] in ('--run', '--script'):
         sys.exit(run_role(args))
-    settings = {**APP_DEFAULTS, **load_json(CONFIG_FILE, {})}
-    if '--play' in args and (Path(settings['game_dir'] or '.') / 'eboot.bin').is_file():
+    saved_settings = load_json(CONFIG_FILE, {})
+    settings = {**APP_DEFAULTS, **saved_settings}
+    if 'brightness_flicker_fix' not in saved_settings and 'small_buffer_readback' in saved_settings:
+        settings['brightness_flicker_fix'] = saved_settings['small_buffer_readback']
+    start_folder = game_folder(settings, settings.get('start', 'u1'))
+    if '--play' in args and start_folder and game_info(
+            start_folder, settings.get('start') if settings.get(f"game_dir_{settings.get('start')}") else None):
         sys.exit(play_without_window(settings))
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)

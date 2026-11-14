@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
+#include "bbport_nan_guard.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 #include "shader_recompiler/ir/attribute.h"
 #include "shader_recompiler/ir/microinstruction.h"
@@ -225,6 +226,16 @@ Id EmitGetAttributeU1(EmitContext& ctx, IR::Attribute attr, u32 comp) {
     }
 }
 
+// bbport: split workgroups (WorkgroupSplit): the guest invocation is the host one plus the
+// host workgroup's position within its guest workgroup.
+static Id SplitLocalInvocation(EmitContext& ctx, Id host_x) {
+    const u32 host_size = ctx.runtime_info.hw.cs.workgroup_size[0] / ctx.workgroup_split;
+    const Id group =
+        ctx.OpCompositeExtract(ctx.U32[1], ctx.OpLoad(ctx.U32[3], ctx.workgroup_id), 0);
+    const Id part = ctx.OpUMod(ctx.U32[1], group, ctx.ConstU32(ctx.workgroup_split));
+    return ctx.OpIAdd(ctx.U32[1], ctx.OpIMul(ctx.U32[1], part, ctx.ConstU32(host_size)), host_x);
+}
+
 Id EmitGetAttributeU32(EmitContext& ctx, IR::Attribute attr, u32 comp) {
     switch (attr) {
     case IR::Attribute::VertexId:
@@ -237,13 +248,28 @@ Id EmitGetAttributeU32(EmitContext& ctx, IR::Attribute attr, u32 comp) {
         return ctx.OpLoad(ctx.U32[1], ctx.base_instance);
     case IR::Attribute::WorkgroupIndex:
         return ctx.workgroup_index_id;
-    case IR::Attribute::WorkgroupId:
-        return ctx.OpCompositeExtract(ctx.U32[1], ctx.OpLoad(ctx.U32[3], ctx.workgroup_id), comp);
-    case IR::Attribute::LocalInvocationId:
-        return ctx.OpCompositeExtract(ctx.U32[1], ctx.OpLoad(ctx.U32[3], ctx.local_invocation_id),
-                                      comp);
-    case IR::Attribute::LocalInvocationIndex:
-        return ctx.OpLoad(ctx.U32[1], ctx.local_invocation_index);
+    case IR::Attribute::WorkgroupId: {
+        const Id id =
+            ctx.OpCompositeExtract(ctx.U32[1], ctx.OpLoad(ctx.U32[3], ctx.workgroup_id), comp);
+        // bbport: split workgroups (WorkgroupSplit): guest workgroup = host workgroup / split.
+        if (ctx.workgroup_split > 1 && comp == 0) {
+            return ctx.OpUDiv(ctx.U32[1], id, ctx.ConstU32(ctx.workgroup_split));
+        }
+        return id;
+    }
+    case IR::Attribute::LocalInvocationId: {
+        const Id id = ctx.OpCompositeExtract(
+            ctx.U32[1], ctx.OpLoad(ctx.U32[3], ctx.local_invocation_id), comp);
+        if (ctx.workgroup_split > 1 && comp == 0) {
+            return SplitLocalInvocation(ctx, id);
+        }
+        return id;
+    }
+    case IR::Attribute::LocalInvocationIndex: {
+        const Id index = ctx.OpLoad(ctx.U32[1], ctx.local_invocation_index);
+        // One-dimensional when split: the index is the X invocation.
+        return ctx.workgroup_split > 1 ? SplitLocalInvocation(ctx, index) : index;
+    }
     case IR::Attribute::SampleIndex:
         return ctx.OpLoad(ctx.U32[1], ctx.sample_index);
     case IR::Attribute::SampleMask:
@@ -316,6 +342,15 @@ void EmitSetAttribute(EmitContext& ctx, IR::Attribute attr, Id value, u32 elemen
         if (element < 3 && ctx.runtime_info.hw.fs.color_buffers[index].blend_self_scale) {
             // Emulates GCN's factor-scaled min/max blend: min/max(src*src, dst*dst).
             value = ctx.OpFMul(ctx.F32[1], value, value);
+        }
+        if (BbNanGuard::ExportNanGuard() && !OutputAttrComponentType(ctx, attr).second) {
+            // NaN -> 0; mode 2 also +-Inf -> +-65504 (bbport_nan_guard.h).
+            // NaN first: FClamp may return either bound for a NaN.
+            value = ctx.OpSelect(ctx.F32[1], ctx.OpIsNan(ctx.U1[1], value), ctx.f32_zero_value, value);
+            if (BbNanGuard::NanGuardMode() == 2) {
+                const Id limit{ctx.ConstF32(65504.0f)};
+                value = ctx.OpFClamp(ctx.F32[1], value, ctx.OpFNegate(ctx.F32[1], limit), limit);
+            }
         }
         if (info.num_components == 1) {
             return op_store(info.id);

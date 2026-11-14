@@ -5,6 +5,7 @@
  *   - the whole package is installed (PlayGo reports every chunk local).
  * Every entry here is an explicit contract; unknown functions still stop. */
 #define _GNU_SOURCE
+#include <unistd.h>
 #include "runtime.h"
 #include "gpu/bbgpu.h"
 #include <stdio.h>
@@ -38,7 +39,6 @@
 #define PLAYGO_BAD_SIZE ((int32_t)0x80B2000B)
 #define PLAYGO_BAD_CHUNK ((int32_t)0x80B2000C)
 #define AUDIO_IN_NOT_OPENED ((int32_t)0x80260109)
-#define TROPHY_INVALID ((int32_t)0x80551604)
 
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static int next_id=1;
@@ -86,7 +86,7 @@ static ABI int32_t system_param(int32_t id,int32_t *value) {
     case 5: *value=0; break;                    /* summer time */
     case 7: *value=0; break;                    /* parental level off */
     case 1000: *value=1; break;                 /* enter button = cross */
-    default: fprintf(stderr,"STOP: unsupported system parameter %d\n",id); exit(21);
+    default: fprintf(stderr,"STOP: unsupported system parameter %d\n",id); runtime_quit(21);
     }
     return 0;
 }
@@ -108,12 +108,17 @@ static ABI int32_t load_exec(const char *path, char *const *argv) {
     putchar('\n');
     const char *file=getenv("BB_LOADEXEC_FILE");
     FILE *f=file && *file ? fopen(file,"wb") : NULL;
-    if (!f) { fputs("STOP: sceSystemServiceLoadExec needs BB_LOADEXEC_FILE (run.py sets it)\n",stderr); exit(21); }
+    if (!f) { fputs("STOP: sceSystemServiceLoadExec needs BB_LOADEXEC_FILE (run.py sets it)\n",stderr); runtime_quit(21); }
     fprintf(f,"%s\n",path);
     for (int i=0;argv && argv[i] && i<32;++i) fprintf(f,"%s\n",argv[i]);
     fclose(f);
     fflush(NULL);
-    _exit(RUNTIME_LOADEXEC_EXIT);
+#ifdef _WIN32
+    /* The next game's window may take the focus from this one (else Windows opens it behind and
+     * it gets no input until clicked). */
+    AllowSetForegroundWindow(ASFW_ANY);
+#endif
+    runtime_quit(RUNTIME_LOADEXEC_EXIT);
 }
 static ABI int32_t launch_browser(void) { note("SystemService: web browser request ignored (offline)"); return 0; }
 
@@ -178,6 +183,29 @@ static ABI int32_t np_state(int32_t user,int32_t *state) {
     return 0;
 }
 static ABI int32_t np_signed_out(void) { return NP_SIGNED_OUT; }
+/* BB_OFFLINE_NPID=1: the player's NP ID / online ID are a local one ("Player") instead of "signed out". The games ask
+ * for the NP ID once after Continue / New Game and, without one, stop on a "friends' stats are not available" notice.
+ * Sign-in state stays signed out: nothing goes online. SceNpOnlineId: 16 characters, terminator, 3 pad bytes;
+ * SceNpId: the online ID then 16 opaque bytes (36 bytes). (Mevlock 8e47c3a.) */
+static int offline_npid(void) {
+    static int on=-1;
+    if (on<0) { const char *e=getenv("BB_OFFLINE_NPID"); on=e && e[0]=='1'; }
+    return on;
+}
+static ABI int32_t np_get_npid(int32_t user,void *npid) {
+    (void)user;
+    if (!offline_npid()) return NP_SIGNED_OUT;
+    if (!npid) return NP_INVALID_ARGUMENT;
+    memset(npid,0,36); memcpy(npid,"Player",6);
+    return 0;
+}
+static ABI int32_t np_get_online_id(int32_t user,void *online_id) {
+    (void)user;
+    if (!offline_npid()) return NP_SIGNED_OUT;
+    if (!online_id) return NP_INVALID_ARGUMENT;
+    memset(online_id,0,20); memcpy(online_id,"Player",6);
+    return 0;
+}
 static ABI int32_t np_register(void *cb,void *arg) { (void)cb; (void)arg; return new_id(); }
 static ABI void np_register_void(void *cb,void *arg) { (void)cb; (void)arg; }
 static ABI int32_t np_request(const void *param) { (void)param; return new_id(); }
@@ -204,7 +232,7 @@ typedef struct { const char *name; int initialized, status; } Dialog;
 static Dialog dialogs[]={{"CommonDialog",0,0},{"MsgDialog",0,0},{"SaveDataDialog",0,0},
                          {"NpProfileDialog",0,0},{"NpCommerceDialog",0,0},{"ImeDialog",0,0},
                          {"ErrorDialog",0,0},{"InvitationDialog",0,0}};
-static int common_initialized;
+static int common_initialized __attribute__((unused));
 static ABI int32_t common_init(void) { common_initialized=1; return 0; }
 static int32_t dialog_init(int i) {
     if (dialogs[i].initialized) return (int32_t)0x80B80004;
@@ -629,37 +657,6 @@ static ABI int32_t ime_result(uint32_t *result) {
 }
 static ABI int32_t ime_term(void) { memset(&ime,0,sizeof(ime)); return 0; }
 
-/* ---- Trophies: accepted locally, recorded in the log ---- */
-static ABI int32_t trophy_context(int32_t *ctx,int32_t user,uint32_t label,uint64_t options) {
-    (void)user; (void)label; (void)options;
-    if (!ctx) return TROPHY_INVALID;
-    *ctx=new_id(); return 0;
-}
-static ABI int32_t trophy_handle(int32_t *handle) { if (!handle) return TROPHY_INVALID; *handle=new_id(); return 0; }
-static ABI int32_t trophy_register(int32_t ctx,int32_t handle,uint64_t options) { (void)ctx; (void)handle; (void)options; return 0; }
-static ABI int32_t trophy_unlock(int32_t ctx,int32_t handle,int32_t id,int32_t *platinum) {
-    (void)ctx; (void)handle;
-    printf("Runtime: trophy %d unlocked\n",id);
-    if (platinum) *platinum=-1;
-    return 0;
-}
-static ABI int32_t trophy_game_info(int32_t ctx,int32_t handle,void *details,void *data) {
-    (void)ctx; (void)handle;
-    if (details) { uint64_t size; memcpy(&size,details,8); memset((char *)details+8,0,size>8 && size<4096 ? size-8 : 0); }
-    if (data) { uint64_t size; memcpy(&size,data,8); memset((char *)data+8,0,size>8 && size<4096 ? size-8 : 0); }
-    return 0;
-}
-static ABI int32_t trophy_info(int32_t ctx,int32_t handle,int32_t id,void *details,void *data) {
-    (void)id; return trophy_game_info(ctx,handle,details,data);
-}
-static ABI int32_t trophy_destroy(int32_t id) { (void)id; return 0; }
-/* No trophy has been earned on this PC: 128 cleared flags, count 0. */
-static ABI int32_t trophy_unlock_state(int32_t ctx,int32_t handle,uint32_t *flags,uint32_t *count) {
-    (void)ctx; (void)handle;
-    if (!flags || !count) return TROPHY_INVALID;
-    memset(flags,0,16); *count=0; return 0;
-}
-
 /* ---- PlayGo: fully installed package ---- */
 static int playgo_handle, playgo_chunks=-1;
 static ABI int32_t playgo_init(const void *params) {
@@ -813,7 +810,7 @@ static const RuntimeExport exports[]={
     {"sceHttpSetEpoll",ok_void}, {"sceHttpUnsetEpoll",ok_void}, {"sceHttpWaitRequest",http_wait},
     {"sceHttpGetStatusCode",http_fail}, {"sceHttpGetResponseContentLength",http_fail},
     {"sceHttpReadData",http_fail},
-    {"sceNpGetState",np_state}, {"sceNpGetOnlineId",np_signed_out}, {"sceNpGetNpId",np_signed_out},
+    {"sceNpGetState",np_state}, {"sceNpGetOnlineId",np_get_online_id}, {"sceNpGetNpId",np_get_npid},
     {"sceNpRegisterStateCallback",np_register}, {"sceNpUnregisterStateCallback",ok_void},
     {"sceNpRegisterGamePresenceCallback",np_register_void}, {"sceNpRegisterPlusEventCallback",np_register},
     {"sceNpUnregisterPlusEventCallback",ok_void}, {"sceNpCheckCallback",ok_void},
@@ -881,9 +878,6 @@ static const RuntimeExport exports[]={
     {"sceNpCommerceDialogUpdateStatus",commerce_status}, {"sceNpCommerceDialogTerminate",commerce_term},
     {"sceImeDialogInit",ime_init}, {"sceImeDialogGetStatus",ime_status}, {"sceImeDialogGetResult",ime_result},
     {"sceImeDialogTerm",ime_term}, {"sceImeDialogAbort",ime_term},
-    {"sceNpTrophyCreateContext",trophy_context}, {"sceNpTrophyCreateHandle",trophy_handle},
-    {"sceNpTrophyRegisterContext",trophy_register}, {"sceNpTrophyUnlockTrophy",trophy_unlock},
-    {"sceNpTrophyGetGameInfo",trophy_game_info}, {"sceNpTrophyGetTrophyInfo",trophy_info},
     {"scePlayGoInitialize",playgo_init}, {"scePlayGoOpen",playgo_open}, {"scePlayGoGetChunkId",playgo_chunk_ids},
     {"scePlayGoGetLocus",playgo_locus}, {"scePlayGoSetInstallSpeed",playgo_speed},
     {"scePlayGoGetInstallSpeed",playgo_get_speed}, {"scePlayGoGetEta",playgo_eta},
@@ -896,8 +890,6 @@ static const RuntimeExport exports[]={
     {"sceErrorDialogInitialize",error_init}, {"sceErrorDialogOpen",error_open},
     {"sceErrorDialogUpdateStatus",error_status}, {"sceErrorDialogTerminate",error_term},
     {"sceInvitationDialogTerminate",invitation_term},
-    {"sceNpTrophyDestroyContext",trophy_destroy}, {"sceNpTrophyDestroyHandle",trophy_destroy},
-    {"sceNpTrophyGetTrophyUnlockState",trophy_unlock_state},
     {"sceAppContentAddcontMount",addcont_mount}, {"sceAppContentAddcontEnqueueDownload",addcont_download},
     {"sceAppContentDownloadDataGetAvailableSpaceKb",download_space},
     {"sceRemoteplayInitialize",remoteplay_init},

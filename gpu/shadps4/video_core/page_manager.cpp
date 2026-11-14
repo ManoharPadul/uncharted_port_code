@@ -113,6 +113,11 @@ struct PageManager::Impl {
         const auto is_gpu_thread = rasterizer->IsGpuSideThread();
         if (is_gpu_thread) {
             BbStats::gpu_signal_faults.fetch_add(1, std::memory_order_relaxed);
+        } else if (runtime_fault_recover) {
+            // A draw-preparation worker can fault while reading ahead while holding a shader
+            // cache lock the GPU thread needs. Recover here so the GPU thread handles that draw;
+            // serving the fault would wait for the thread that is blocked on this lock.
+            return false;
         }
         if (Common::IsWriteError(context)) {
             BbStats::Timer timer{BbStats::t_write_faults};

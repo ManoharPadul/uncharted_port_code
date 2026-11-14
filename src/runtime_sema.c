@@ -21,18 +21,17 @@ typedef struct Sema {
     unsigned active;
     int deleted;
     Waiter *first;
-    struct Sema *next;
 } Sema;
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
-static Sema *registry;
+/* IDs increase monotonically and are never reused. Direct indexing avoids walking a
+ * process-lifetime list every time a guest thread waits on or signals a semaphore. */
+static Sema **by_id;
+static uint32_t by_id_size;
 static uint32_t next_id=1;
 static size_t created, deleted, acquired, signaled, timed_out;
-static Sema *find(uint32_t id) {
-    for (Sema *s=registry;s;s=s->next) if (s->id==id) return s;
-    return NULL;
-}
+static Sema *find(uint32_t id) { return id<by_id_size ? by_id[id] : NULL; }
 static void host_check(int e) {
-    if (e) { fprintf(stderr,"STOP: semaphore host error %d\n",e); exit(21); }
+    if (e) { fprintf(stderr,"STOP: semaphore host error %d\n",e); runtime_quit(21); }
 }
 /* Waits use this clock for their deadlines. winpthreads condition variables accept only
  * CLOCK_REALTIME (pthread_condattr_setclock(CLOCK_MONOTONIC) fails with EINVAL). */
@@ -49,13 +48,20 @@ static uint64_t now_ns(void) {
 static ABI int32_t sem_create(uint32_t *out,const char *name,uint32_t attr,
                               int32_t initial,int32_t maximum,const void *options) {
     if (!out || !name || attr>2 || initial<0 || maximum<=0 || initial>maximum) return ERR(22);
-    if (options) { fputs("STOP: semaphore options are not implemented\n",stderr); exit(21); }
+    if (options) { fputs("STOP: semaphore options are not implemented\n",stderr); runtime_quit(21); }
     Sema *s=calloc(1,sizeof(*s));
     if (!s) return ERR(12);
     pthread_mutex_lock(&lock);
     if (next_id==UINT32_MAX) { pthread_mutex_unlock(&lock); free(s); return ERR(28); }
+    if (next_id>=by_id_size) {
+        uint32_t size=by_id_size ? (by_id_size<UINT32_MAX/2 ? by_id_size*2 : UINT32_MAX) : 256;
+        Sema **grown=realloc(by_id,(size_t)size*sizeof(*grown));
+        if (!grown) { pthread_mutex_unlock(&lock); free(s); return ERR(12); }
+        memset(grown+by_id_size,0,(size_t)(size-by_id_size)*sizeof(*grown));
+        by_id=grown; by_id_size=size;
+    }
     s->id=next_id++; s->attr=attr; s->count=s->initial=initial; s->maximum=maximum;
-    s->next=registry; registry=s; *out=s->id; ++created;
+    by_id[s->id]=s; *out=s->id; ++created;
     printf("Runtime: semaphore id=%u, attr=%u, initial=%d, max=%d\n",s->id,attr,initial,maximum);
     pthread_mutex_unlock(&lock);
     return 0;
@@ -150,10 +156,9 @@ static ABI int32_t sem_cancel(uint32_t id,int32_t count,int32_t *waiters) {
 }
 static ABI int32_t sem_delete(uint32_t id) {
     pthread_mutex_lock(&lock);
-    Sema **p=&registry;
-    while (*p && (*p)->id!=id) p=&(*p)->next;
-    if (!*p) { pthread_mutex_unlock(&lock); return ERR(3); }
-    Sema *s=*p; *p=s->next; s->deleted=1; ++deleted;
+    Sema *s=find(id);
+    if (!s) { pthread_mutex_unlock(&lock); return ERR(3); }
+    by_id[id]=NULL; s->deleted=1; ++deleted;
     wake_all(s,ERR(13));
     if (!s->active) free(s);
     pthread_mutex_unlock(&lock);

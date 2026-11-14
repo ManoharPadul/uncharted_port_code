@@ -28,6 +28,7 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         for (int u = 0; u < UpscalerCount; ++u) {
             if (value == UpscalerName(u)) {
                 v.upscaler = u;
+                v.requested_upscaler = u;
             }
         }
     } else if (key == "frame_gen") {
@@ -64,6 +65,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.fsr4_auto_exposure = i != 0;
     } else if (key == "fsr4_invert_jitter") {
         v.fsr4_invert_jitter = i != 0;
+    } else if (key == "dlss_xess_invert_jitter") {
+        v.dlss_xess_invert_jitter = i != 0;
     } else if (key == "model_lod") {
         v.model_lod = std::clamp(i, -2, 2);
     } else if (key == "live_resolution") {
@@ -109,6 +112,14 @@ void Load() {
         std::fclose(file);
         std::printf("Settings: %s\n", Path());
     }
+    for (int e = 0; e < EffectCount; ++e) {
+        if (std::strcmp(Effects[e].key, "effect_dof") == 0) {
+            std::printf("Graphics effect: depth of field %s (effect_dof=%d)\n",
+                        v.effects[e].load(std::memory_order_relaxed) ? "on" : "off",
+                        int(v.effects[e].load(std::memory_order_relaxed)));
+            break;
+        }
+    }
     // Environment overrides (scripts, A/B tests).
     if (const char* env = std::getenv("BB_UPSCALER")) {
         v.upscaler = UpscalerOff;
@@ -128,6 +139,10 @@ void Load() {
             Set(v, key, value);
         }
     }
+    std::printf("Temporal AA: jitter %s, sharpening %s (%.2f), DLSS/XeSS jitter inversion %s\n",
+                v.jitter.load() ? "on" : "off", v.sharpen.load() ? "on" : "off",
+                v.sharpness.load(), v.dlss_xess_invert_jitter.load() ? "on" : "off");
+    v.requested_upscaler = v.upscaler.load();
     v.startup_preset = v.preset;
     v.startup_upscaler = v.upscaler;
     v.startup_object_motion = v.object_motion;
@@ -144,6 +159,9 @@ void ConfigureUpscalerSupport(bool fsr4, bool fsr411) {
     v.fsr4_supported = fsr4;
     v.fsr411_supported = fsr4 && fsr411;
     const int requested = v.upscaler;
+    std::printf("Upscaler: FSR 4 INT8 %s, FSR 4.1.1 %s; requested %s\n",
+                fsr4 ? "supported" : "unsupported", v.fsr411_supported ? "supported" : "unsupported",
+                UpscalerName(requested));
     if ((requested == UpscalerFsr4 && !v.fsr4_supported) ||
         (requested == UpscalerFsr411 && !v.fsr411_supported)) {
         v.fsr4_problem = "GPU does not support the selected FSR 4 shaders; using FSR 3.1";
@@ -162,6 +180,39 @@ void ConfigureDlssSupport(bool available, const char* problem) {
     if (v.upscaler == UpscalerDlss && !available) {
         std::printf("Upscaler: DLSS unavailable (%s); falling back to FSR 3.1\n",
                     kept.empty() ? "uncharted_dlss.dll or nvngx_dlss.dll missing" : kept.c_str());
+        v.upscaler = UpscalerFsr3;
+    }
+}
+
+void ConfigureDlssNrSupport(int status, const char* problem) {
+    auto& v = Get();
+    const int next = std::clamp(status, int(DlssNrOff), int(DlssNrUnsupported));
+    const int previous = v.dlss_nr_status.exchange(next);
+    v.dlss_nr_requested = next != DlssNrOff;
+    static std::string kept;
+    kept = problem ? problem : "";
+    v.dlss_nr_problem = next == DlssNrUnsupported && !kept.empty() ? kept.c_str() : nullptr;
+    if (previous != next) {
+        const char* label = next == DlssNrOff ? "off"
+                          : next == DlssNrChecking ? "checking"
+                          : next == DlssNrReady ? "ready; not evaluated yet"
+                          : next == DlssNrRunning ? "running (evaluation succeeded)"
+                                                  : "unsupported";
+        std::printf("DLSS-NR: %s%s%s\n", label,
+                    next == DlssNrUnsupported && !kept.empty() ? " — " : "",
+                    next == DlssNrUnsupported ? kept.c_str() : "");
+    }
+}
+
+void ConfigureXessSupport(bool available, const char* problem) {
+    auto& v = Get();
+    v.xess_supported = available;
+    static std::string kept;
+    kept = problem ? problem : "";
+    v.xess_problem = available || kept.empty() ? nullptr : kept.c_str();
+    if (v.upscaler == UpscalerXess && !available) {
+        std::printf("Upscaler: XeSS unavailable (%s); falling back to FSR 3.1\n",
+                    kept.empty() ? "libxess.dll missing" : kept.c_str());
         v.upscaler = UpscalerFsr3;
     }
 }
@@ -197,13 +248,15 @@ void Save() {
                  "# bbport settings (in-game menu: Insert / L3+R3)\n"
                  "upscaler=%s\npreset=%d\nsharpen=%d\nsharpness=%.2f\njitter=%d\n"
                  "reactive=%d\nobject_motion=%d\nreactive_scale=%.2f\nreactive_threshold=%.2f\nreactive_max=%.2f\n"
-                 "debug_view=%d\nshow_fps=%d\nfsr4_auto_exposure=%d\nfsr4_invert_jitter=%d\n",
-                 UpscalerName(v.upscaler), v.preset.load(), int(v.sharpen.load()),
+                 "debug_view=%d\nshow_fps=%d\nfsr4_auto_exposure=%d\nfsr4_invert_jitter=%d\n"
+                 "dlss_xess_invert_jitter=%d\n",
+                 UpscalerName(v.requested_upscaler), v.preset.load(), int(v.sharpen.load()),
                  v.sharpness.load(), int(v.jitter.load()), int(v.reactive.load()),
                  int(v.object_motion.load()),
                  v.reactive_scale.load(), v.reactive_threshold.load(), v.reactive_max.load(),
                  v.debug_view.load(), int(v.show_fps.load()),
-                 int(v.fsr4_auto_exposure.load()), int(v.fsr4_invert_jitter.load()));
+                 int(v.fsr4_auto_exposure.load()), int(v.fsr4_invert_jitter.load()),
+                 int(v.dlss_xess_invert_jitter.load()));
     // Read by patches.py at start.
     for (int e = 0; e < EffectCount; ++e) {
         std::fprintf(file, "%s=%d\n", Effects[e].key, int(v.effects[e].load()));
@@ -230,13 +283,21 @@ const char* PresetName(int preset) {
 }
 
 const char* UpscalerName(int upscaler) {
-    static constexpr const char* names[UpscalerCount] = {"off", "fsr3", "fsr4", "fsr411", "taa", "dlss"};
+    static constexpr const char* names[UpscalerCount] = {"off", "fsr3", "fsr4", "fsr411", "taa", "dlss", "xess"};
     return names[std::clamp(upscaler, 0, UpscalerCount - 1)];
 }
 
 const char* FrameGenName(int frame_gen) {
     static constexpr const char* names[FrameGenCount] = {"off", "fsr3", "dlss"};
     return names[std::clamp(frame_gen, 0, FrameGenCount - 1)];
+}
+
+bool FsrDriverValidated(unsigned driver_id) {
+    static constexpr unsigned validated[] = {0}; // VkDriverId values; 0 is no driver
+    for (const unsigned id : validated) {
+        if (id != 0 && id == driver_id) return true;
+    }
+    return false;
 }
 
 } // namespace BbSettings

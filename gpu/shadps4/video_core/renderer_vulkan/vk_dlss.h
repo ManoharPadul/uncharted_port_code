@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 IFreemz, bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// bbport: NVIDIA DLSS Super Resolution through the optional bbport_dlss.dll bridge (gpu/
+// bbport: NVIDIA DLSS Super Resolution through the optional uncharted_dlss.dll bridge (gpu/
 // dlss_bridge, MIT), loaded at run time from next to bb-probe.exe together with NVIDIA's
 // nvngx_dlss.dll. The port itself contains no NVIDIA code; without the DLLs, on other GPUs or
 // with BB_DLSS=0 nothing changes. Adapted from IFreemz/shadPS4-Bloodborne-DLSS-FSR
@@ -36,6 +36,11 @@ public:
     /// Why DLSS cannot run on this system (empty when it can, or before device creation).
     [[nodiscard]] std::string Problem() const;
 
+    /// Optional NGX Neural Rendering (feature 18), independent of DLSS SR/Frame Generation.
+    [[nodiscard]] bool NeuralRequested() const;
+    [[nodiscard]] bool NeuralAvailable() const;
+    [[nodiscard]] std::string NeuralProblem() const;
+
     struct Resource {
         vk::Image image;
         vk::ImageView view;
@@ -64,6 +69,23 @@ public:
     bool CreateFeature(vk::CommandBuffer command, const FeatureDesc& desc);
     bool Evaluate(vk::CommandBuffer command, const Frame& frame);
     void ReleaseFeature();
+
+    struct NeuralFeatureDesc {
+        u32 width, height;
+        bool operator==(const NeuralFeatureDesc&) const = default;
+    };
+    struct NeuralFrame {
+        Resource color, depth, motion, output;
+        bool reset;
+        bool depth_inverted = false;
+        float motion_scale_x = 1.0f;
+        float motion_scale_y = 1.0f;
+    };
+    [[nodiscard]] bool HasNeuralFeature(const NeuralFeatureDesc& desc) const;
+    /// The GPU must be done with the previous feature before recreating or releasing it.
+    bool CreateNeuralFeature(vk::CommandBuffer command, const NeuralFeatureDesc& desc);
+    bool EvaluateNeural(vk::CommandBuffer command, const NeuralFrame& frame);
+    void ReleaseNeuralFeature();
 
     // DLSS Frame Generation (nvngx_dlssg.dll, GeForce RTX 40 and newer).
 

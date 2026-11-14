@@ -60,6 +60,7 @@ static GuestThread *threads;
 static _Thread_local GuestThread *current;
 static _Thread_local int32_t guest_errno;
 static void apply_affinity(GuestThread *t,int current_thread);
+static void apply_priority(GuestThread *t,int current_thread);
 static const unsigned char *tls_template;
 static uint64_t tls_filesz, tls_memsz, tls_align=16;
 static size_t created, joined_count, exited;
@@ -74,18 +75,18 @@ static DWORD tls_slot=TLS_OUT_OF_INDEXES;
 uint32_t runtime_thread_tcb_offset(void) {
     if (tls_slot==TLS_OUT_OF_INDEXES) {
         tls_slot=TlsAlloc();
-        if (tls_slot>=64) { fprintf(stderr,"STOP: no TEB TLS slot below 64 (got %lu)\n",tls_slot); exit(21); }
+        if (tls_slot>=64) { fprintf(stderr,"STOP: no TEB TLS slot below 64 (got %lu)\n",tls_slot); runtime_quit(21); }
     }
     return 0x1480+8*(uint32_t)tls_slot;
 }
 static void set_gs(void *base) {
     runtime_thread_tcb_offset();
-    if (!TlsSetValue(tls_slot,base)) { fprintf(stderr,"STOP: TlsSetValue failed (%lu)\n",GetLastError()); exit(21); }
+    if (!TlsSetValue(tls_slot,base)) { fprintf(stderr,"STOP: TlsSetValue failed (%lu)\n",GetLastError()); runtime_quit(21); }
 }
 #define tls_block_alloc(size) _aligned_malloc(size,64)
 #else
 static void set_gs(void *base) {
-    if (syscall(SYS_arch_prctl,ARCH_SET_GS,(unsigned long)base)) { perror("STOP: arch_prctl(ARCH_SET_GS)"); exit(21); }
+    if (syscall(SYS_arch_prctl,ARCH_SET_GS,(unsigned long)base)) { perror("STOP: arch_prctl(ARCH_SET_GS)"); runtime_quit(21); }
 }
 #define tls_block_alloc(size) aligned_alloc(64,size)
 #endif
@@ -132,6 +133,7 @@ void runtime_thread_attach_host(const char *name) {
     GuestThread *t=runtime_thread_current();
     snprintf(t->name,sizeof(t->name),"%s",name ? name : "host");
 }
+const char *runtime_thread_name_here(void) { return current ? current->name : NULL; }
 void runtime_thread_attach_main(void) {
     GuestThread *t=runtime_thread_current();
     snprintf(t->name,sizeof(t->name),"main");
@@ -260,11 +262,13 @@ static void set_host_name(const char *name) {
 #define exit_setjmp(t) setjmp((t)->exit_jump)
 #define exit_longjmp(t) longjmp((t)->exit_jump,1)
 #endif
-/* BB_GUEST_MXCSR=<hex>: guest threads start with that MXCSR (0x9fc0 is the value sceFiber uses
- * for a fresh FPU state: flush to zero, denormals are zero) and the x87 control word 0x037f.
- * Off by default (the host's 0x1f80): tried against U3's exploding cloth bones, no change. */
+/* Guest threads start with the PS4's FPU state: MXCSR 0x9fc0 (the value sceFiber uses for a fresh
+ * FPU state: flush to zero, denormals are zero) and the x87 control word 0x037f. The game's
+ * fibers already ran with it while its threads used the host's 0x1f80, so the same physics job
+ * could compute differently depending on where it ran (U2's floating NPCs, issue #33).
+ * BB_GUEST_MXCSR=<hex> picks another value; BB_GUEST_MXCSR=1f80 is the old host default. */
 void runtime_set_guest_fpu(void) {
-    static unsigned value=0;
+    static unsigned value=0x9fc0;
     static int once;
     if (!once) {
         const char *env=getenv("BB_GUEST_MXCSR");
@@ -282,6 +286,7 @@ static void *host_start(void *p) {
     attach(t);
     set_host_name(t->name);
     runtime_set_guest_fpu();
+    if (t->attr.prio!=DEFAULT_PRIO) apply_priority(t,1);
     if (t->attr.affinity!=0x7f) apply_affinity(t,1);
     if (!exit_setjmp(t)) t->result=t->entry(t->argument);
     runtime_thread_keys_cleanup();
@@ -316,7 +321,7 @@ static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,
     *out=t;
     int e=pthread_create(&t->host,&host,host_start,t);
     pthread_attr_destroy(&host);
-    if (e) { fprintf(stderr,"STOP: host pthread_create failed: %d\n",e); exit(21); }
+    if (e) { fprintf(stderr,"STOP: host pthread_create failed: %d\n",e); runtime_quit(21); }
     if (t->detached) pthread_detach(t->host);
     pthread_mutex_lock(&lock); ++created; pthread_mutex_unlock(&lock);
     printf("Runtime: guest thread '%s' created (stack=%llu, prio=%d)\n",t->name,(unsigned long long)stack,t->attr.prio);
@@ -332,7 +337,7 @@ static ABI int32_t thread_join(GuestThread *t,void **result) {
     t->joined=1;
     void *value=NULL;
     int e=pthread_join(t->host,&value);
-    if (e) { fprintf(stderr,"STOP: host pthread_join failed: %d\n",e); exit(21); }
+    if (e) { fprintf(stderr,"STOP: host pthread_join failed: %d\n",e); runtime_quit(21); }
     if (result) *result=t->result;
     pthread_mutex_lock(&lock); ++joined_count; pthread_mutex_unlock(&lock);
     return 0;
@@ -346,7 +351,7 @@ static ABI int32_t thread_detach(GuestThread *t) {
 }
 static ABI __attribute__((noreturn)) void thread_exit(void *value) {
     GuestThread *t=runtime_thread_current();
-    if (t->host_owned) { fputs("STOP: pthread_exit on host-owned/main thread\n",stderr); exit(21); }
+    if (t->host_owned) { fputs("STOP: pthread_exit on host-owned/main thread\n",stderr); runtime_quit(21); }
     t->result=value;
     /* No host unwinder: guest frames have no registered FDEs. */
     exit_longjmp(t);
@@ -357,14 +362,45 @@ static ABI int32_t thread_get_prio(GuestThread *t,int *prio) {
     if (!prio) return ERR(22);
     *prio=t->attr.prio; return 0;
 }
+/* PS4 priorities run from 256 (highest) to 767 (lowest); 700 is the default and what nearly every
+ * game thread uses. The Nd job workers are created at 767 and the file I/O threads at 260-272.
+ * Windows has fewer levels, so the guest range is cut into bands around NORMAL. Without this the
+ * spinning idle workers ran at the same priority as the threads doing real work (and starved
+ * the GPU command thread on CPUs with few cores). Off by default since 0.3.11: the 4-core
+ * cmdBuf.m_bInUse crash they were for is fixed by the job wait patch (probe.c), and with them on it
+ * was only rarer (Mevlock). BB_THREAD_PRIO=1 turns them on. */
+static int host_priority(int prio) {
+#ifdef _WIN32
+    static int enabled=-1;
+    if (enabled<0) { const char *env=getenv("BB_THREAD_PRIO"); enabled=env && env[0]=='1'; }
+    if (!enabled) return THREAD_PRIORITY_NORMAL;
+    if (prio<=300) return THREAD_PRIORITY_ABOVE_NORMAL;
+    if (prio<720) return THREAD_PRIORITY_NORMAL;
+    if (prio<0x2f0) return THREAD_PRIORITY_BELOW_NORMAL;
+    return THREAD_PRIORITY_LOWEST;
+#else
+    (void)prio; return 0;
+#endif
+}
+static void apply_priority(GuestThread *t,int current_thread) {
+#ifdef _WIN32
+    if (t->finished) return;
+    HANDLE handle=current_thread ? GetCurrentThread() : (HANDLE)pthread_gethandle(t->host);
+    if (handle) SetThreadPriority(handle,host_priority(t->attr.prio));
+#else
+    (void)t; (void)current_thread;
+#endif
+}
 static ABI int32_t thread_set_prio(GuestThread *t,int prio) {
     if (!find_thread(t)) return ERR(3);
-    t->attr.prio=prio; return 0;
+    t->attr.prio=prio;
+    apply_priority(t,t==current);
+    return 0;
 }
 /* BB_AFFINITY=1: the guest's core masks are applied, PS4 core i on host logical processor 2*i
  * (one per physical core where SMT pairs neighbour). Off by default: the PS4 scheduler's
  * guarantees (threads on one core never run at once) are not otherwise reproduced. */
-static int affinity_enabled(void) {
+static int __attribute__((unused)) affinity_enabled(void) {
     static int value=-1;
     if (value<0) { const char *env=getenv("BB_AFFINITY"); value=env && env[0]=='1'; }
     return value;

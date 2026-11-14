@@ -32,6 +32,7 @@ int Dlss::QualityForScale(float scale) {
 namespace {
 constexpr wchar_t BridgeName[] = L"uncharted_dlss.dll";
 constexpr wchar_t NgxName[] = L"nvngx_dlss.dll";
+constexpr wchar_t NgxNrName[] = L"nvngx_dlssnr.dll";
 
 std::filesystem::path ExecutableDirectory() {
     std::wstring path(MAX_PATH, L'\0');
@@ -73,16 +74,26 @@ struct Dlss::Impl {
     HMODULE module{};
     const BbDlssApi* api{};
     std::vector<std::string> instance_extensions, device_extensions;
+    std::vector<std::string> nr_instance_extensions, nr_device_extensions;
     std::optional<FeatureDesc> feature;
     std::optional<FrameGenDesc> frame_gen;
+    std::optional<NeuralFeatureDesc> nr_feature;
     int frame_gen_max{};
     std::string problem;
+    std::string nr_problem;
     bool eligible{true}, instance_ready{}, device_ready{}, initialized{}, available{};
+    bool nr_requested{}, nr_instance_ready{}, nr_device_ready{}, nr_available{};
 
     void Disable(std::string_view reason) {
         eligible = available = false;
         problem = reason;
         std::printf("DLSS: unavailable (%.*s)\n", int(reason.size()), reason.data());
+    }
+
+    void DisableNeural(std::string_view reason) {
+        nr_available = false;
+        nr_problem = reason;
+        std::printf("DLSS-NR: unavailable (%.*s)\n", int(reason.size()), reason.data());
     }
 };
 
@@ -130,7 +141,33 @@ Dlss::Dlss() : impl{std::make_unique<Impl>()} {
     std::filesystem::create_directories(data, error);
     if (!impl->api->Configure(directory.c_str(), data.c_str(), BridgeLog)) {
         impl->Disable("bridge configuration failed");
+        return;
     }
+    // DLSS Neural Rendering (NGX feature 18) was removed from the application.
+    // Keep this path off even if an old launcher setting or user environment variable remains.
+    impl->nr_requested = false;
+}
+
+bool CollectOptionalNrExtensions(vk::PhysicalDevice physical, std::vector<const char*>& enabled) {
+    const auto [result, available] = physical.enumerateDeviceExtensionProperties();
+    if (result != vk::Result::eSuccess)
+        return false;
+    // These are the additional Vulkan interfaces the reference implementation requests when
+    // available. NGX's own mandatory requirements are collected separately above.
+    static constexpr const char* optional[] = {
+        "VK_NVX_binary_import", "VK_NVX_image_view_handle", "VK_KHR_push_descriptor",
+        "VK_KHR_buffer_device_address"};
+    for (const char* name : optional) {
+        const bool present = std::ranges::any_of(available, [&](const auto& extension) {
+            return std::strcmp(extension.extensionName.data(), name) == 0;
+        });
+        if (present && std::ranges::none_of(enabled, [&](const char* current) {
+                return std::strcmp(current, name) == 0;
+            })) {
+            enabled.push_back(name);
+        }
+    }
+    return true;
 }
 
 Dlss::~Dlss() {
@@ -152,6 +189,18 @@ void Dlss::AppendInstanceExtensions(std::vector<const char*>& enabled) {
         return impl->Disable("required Vulkan instance extensions are missing");
     }
     impl->instance_ready = true;
+    if (impl->nr_requested && impl->api->abi >= 3 && impl->api->NeuralInstanceExtensions) {
+        u32 nr_count{};
+        const VkExtensionProperties* nr_required{};
+        if (!impl->api->NeuralInstanceExtensions(&nr_count, &nr_required) ||
+            !CollectExtensions(nr_required, nr_count, extensions,
+                               impl->nr_instance_extensions, enabled)) {
+            const char* reason = impl->api->NeuralProblem();
+            impl->DisableNeural(reason ? reason : "required DLSS-NR Vulkan instance extensions are missing");
+        } else {
+            impl->nr_instance_ready = true;
+        }
+    }
 }
 
 void Dlss::AppendDeviceExtensions(vk::Instance instance, vk::PhysicalDevice physical,
@@ -163,17 +212,39 @@ void Dlss::AppendDeviceExtensions(vk::Instance instance, vk::PhysicalDevice phys
     if (properties.vendorID != 0x10de) {
         return impl->Disable("not an NVIDIA GPU");
     }
-    u32 count{};
-    const VkExtensionProperties* required{};
-    if (!impl->api->DeviceExtensions(instance, physical, &count, &required)) {
-        return impl->Disable("this GPU or driver does not support DLSS (GeForce RTX needed)");
-    }
     const auto [result, extensions] = physical.enumerateDeviceExtensionProperties();
-    if (result != vk::Result::eSuccess ||
-        !CollectExtensions(required, count, extensions, impl->device_extensions, enabled)) {
-        return impl->Disable("required Vulkan device extensions are missing");
+    if (result != vk::Result::eSuccess) {
+        return impl->Disable("Vulkan device extension query failed");
     }
-    impl->device_ready = true;
+    bool dlss_device_ready = false;
+    if (impl->api->DeviceExtensions) {
+        u32 count{};
+        const VkExtensionProperties* required{};
+        if (impl->api->DeviceExtensions(instance, physical, &count, &required) &&
+            CollectExtensions(required, count, extensions, impl->device_extensions, enabled)) {
+            dlss_device_ready = true;
+        } else {
+            impl->problem = "this GPU or driver does not support DLSS (GeForce RTX needed)";
+            std::printf("DLSS: unavailable (%s)\n", impl->problem.c_str());
+        }
+    }
+    if (impl->nr_requested && impl->nr_instance_ready && impl->api->abi >= 3 &&
+        impl->api->NeuralDeviceExtensions) {
+        u32 count{};
+        const VkExtensionProperties* required{};
+        if (impl->api->NeuralDeviceExtensions(instance, physical, &count, &required) &&
+            CollectExtensions(required, count, extensions, impl->nr_device_extensions, enabled) &&
+            CollectOptionalNrExtensions(physical, enabled)) {
+            impl->nr_device_ready = true;
+            std::printf("DLSS-NR: NGX feature 18 and required Vulkan extensions passed device checks\n");
+        } else {
+            const char* reason = impl->api->NeuralProblem();
+            impl->DisableNeural(reason ? reason : "required DLSS-NR Vulkan device extensions are missing");
+        }
+    } else if (impl->nr_requested && impl->nr_problem.empty()) {
+        impl->DisableNeural("DLSS-NR Vulkan instance requirements were not satisfied");
+    }
+    impl->device_ready = dlss_device_ready || impl->nr_device_ready;
 }
 
 void Dlss::Initialize(vk::Instance instance, vk::PhysicalDevice physical, vk::Device device) {
@@ -186,8 +257,25 @@ void Dlss::Initialize(vk::Instance instance, vk::PhysicalDevice physical, vk::De
                                VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr)) {
         return impl->Disable("NVIDIA NGX initialization failed (update the GPU driver)");
     }
-    impl->available = true;
-    std::printf("DLSS: ready\n");
+    impl->available = impl->api->abi >= 3 && impl->api->SuperSamplingAvailable
+                          ? impl->api->SuperSamplingAvailable() != 0
+                          : true;
+    impl->nr_available = impl->nr_requested && impl->nr_device_ready && impl->api->abi >= 3 &&
+                         impl->api->NeuralAvailable && impl->api->NeuralAvailable() != 0;
+    if (impl->available) {
+        std::printf("DLSS: ready\n");
+    } else {
+        impl->problem = "DLSS Super Resolution is unsupported by this runtime or driver";
+        std::printf("DLSS: unavailable (%s)\n", impl->problem.c_str());
+    }
+    if (impl->nr_available) {
+        std::printf("DLSS-NR: ready; not active until a frame evaluation succeeds\n");
+    } else if (impl->nr_requested) {
+        const char* reason = impl->api->abi >= 3 && impl->api->NeuralProblem
+                                 ? impl->api->NeuralProblem()
+                                 : nullptr;
+        impl->DisableNeural(reason ? reason : "NGX feature 18 initialization is unsupported");
+    }
     if (impl->api->abi >= 2) {
         impl->frame_gen_max = std::max(0, impl->api->FrameGenMaxCount());
     } else {
@@ -253,6 +341,77 @@ int Dlss::FrameGenMaxCount() const {
     return impl->available ? impl->frame_gen_max : 0;
 }
 
+bool Dlss::NeuralRequested() const {
+    return impl->nr_requested;
+}
+
+bool Dlss::NeuralAvailable() const {
+    return impl->nr_available;
+}
+
+std::string Dlss::NeuralProblem() const {
+    if (!impl->nr_problem.empty())
+        return impl->nr_problem;
+    if (impl->api && impl->api->abi >= 3 && impl->api->NeuralProblem) {
+        if (const char* reason = impl->api->NeuralProblem())
+            return reason;
+    }
+    return {};
+}
+
+bool Dlss::HasNeuralFeature(const NeuralFeatureDesc& desc) const {
+    return impl->nr_feature && *impl->nr_feature == desc;
+}
+
+bool Dlss::CreateNeuralFeature(vk::CommandBuffer command, const NeuralFeatureDesc& desc) {
+    if (!NeuralAvailable() || impl->api->abi < 3 || !impl->api->NeuralCreate)
+        return false;
+    impl->nr_feature.reset();
+    const BbDlssNrFeature feature{desc.width, desc.height};
+    if (!impl->api->NeuralCreate(command, &feature)) {
+        impl->nr_available = false;
+        impl->nr_problem = NeuralProblem();
+        if (impl->nr_problem.empty())
+            impl->nr_problem = "NGX could not create the feature 18 pass";
+        return false;
+    }
+    impl->nr_feature = desc;
+    return true;
+}
+
+bool Dlss::EvaluateNeural(vk::CommandBuffer command, const NeuralFrame& frame) {
+    if (!NeuralAvailable() || !impl->nr_feature || impl->api->abi < 3 ||
+        !impl->api->NeuralEvaluate)
+        return false;
+    const auto image = [](const Resource& r) {
+        const vk::ImageSubresourceRange range{r.aspect, 0, 1, 0, 1};
+        return BbDlssImage{r.image,
+                           r.view,
+                           static_cast<VkImageSubresourceRange>(range),
+                           static_cast<VkFormat>(r.format),
+                           r.width,
+                           r.height};
+    };
+    const BbDlssNrEvaluate evaluate{
+        image(frame.color), image(frame.depth), image(frame.motion), image(frame.output),
+        frame.output.width, frame.output.height, frame.depth_inverted ? 1 : 0,
+        frame.reset ? 1 : 0, frame.motion_scale_x, frame.motion_scale_y};
+    if (!impl->api->NeuralEvaluate(command, &evaluate)) {
+        impl->nr_available = false;
+        impl->nr_problem = NeuralProblem();
+        if (impl->nr_problem.empty())
+            impl->nr_problem = "NGX rejected a DLSS-NR frame";
+        return false;
+    }
+    return true;
+}
+
+void Dlss::ReleaseNeuralFeature() {
+    impl->nr_feature.reset();
+    if (impl->api && impl->api->abi >= 3 && impl->api->NeuralRelease)
+        impl->api->NeuralRelease();
+}
+
 bool Dlss::HasFrameGen(const FrameGenDesc& desc) const {
     return impl->frame_gen && *impl->frame_gen == desc;
 }
@@ -304,6 +463,7 @@ void Dlss::Shutdown() {
     impl->available = false;
     impl->feature.reset();
     impl->frame_gen.reset();
+    impl->nr_feature.reset();
     if (impl->api && impl->initialized) {
         impl->api->Shutdown();
         impl->initialized = false;
@@ -328,6 +488,9 @@ bool Dlss::Available() const {
 std::string Dlss::Problem() const {
     return {};
 }
+bool Dlss::NeuralRequested() const { return false; }
+bool Dlss::NeuralAvailable() const { return false; }
+std::string Dlss::NeuralProblem() const { return {}; }
 bool Dlss::HasFeature(const FeatureDesc&) const {
     return false;
 }
@@ -338,6 +501,10 @@ bool Dlss::Evaluate(vk::CommandBuffer, const Frame&) {
     return false;
 }
 void Dlss::ReleaseFeature() {}
+bool Dlss::HasNeuralFeature(const NeuralFeatureDesc&) const { return false; }
+bool Dlss::CreateNeuralFeature(vk::CommandBuffer, const NeuralFeatureDesc&) { return false; }
+bool Dlss::EvaluateNeural(vk::CommandBuffer, const NeuralFrame&) { return false; }
+void Dlss::ReleaseNeuralFeature() {}
 int Dlss::FrameGenMaxCount() const {
     return 0;
 }

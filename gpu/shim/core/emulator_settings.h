@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <cstdio>
 #include <string>
 #include "common/types.h"
 
@@ -29,7 +30,21 @@ public:
     int GetRcasAttenuation() { static const auto value = int(Number("BB_RCAS_ATTENUATION", 250)); return value; }
     // bbport: Relaxed by default: without readbacks FaceGen reads stale GPU-written vertices
     // (vertex explosions); in Hunter's Nightmare it costs no measurable frame rate.
-    u32 GetReadbacksMode() { static const auto value = u32(Number("BB_READBACKS", GpuReadbacksMode::Relaxed)); return value; }
+    u32 GetReadbacksMode() {
+        static const auto value = [] {
+            const char* selected = std::getenv("UNCHARTED_READBACKS");
+            if (!selected || !*selected) selected = std::getenv("BB_READBACKS");
+            char* end = nullptr;
+            const long mode = selected ? std::strtol(selected, &end, 10) : Relaxed;
+            const bool valid = selected && end != selected && !*end && mode >= Disabled && mode <= Precise;
+            const auto effective = valid ? u32(mode) : u32(Relaxed);
+            std::printf("GPU readbacks: %s (%u)\n",
+                        effective == Precise ? "Precise" : effective == Relaxed ? "Relaxed" : "Off",
+                        effective);
+            return effective;
+        }();
+        return value;
+    }
     // bbport: BB_VBLANK_HZ=0 (uncapped presets): vblank runs at 480 Hz so a finished frame is
     // shown within ~2 ms instead of waiting for the next display-rate vblank (below the display
     // rate frames alternated 10/20 ms at 100 Hz: judder), and GetFrameLimit() caps the rate at

@@ -6,6 +6,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 #include "../bbgpu.h"
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
@@ -37,6 +38,10 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent);
 /// Every presented frame (FPS readout; BB_FPS_LOG=1 prints the rate every 5 seconds).
 void NotePresent();
 
+/// Any thread: queues the notice of an earned trophy (grade 1 platinum .. 4 bronze, `png` the
+/// trophy's icon file or empty). Notices are shown at the top of the screen one after the other.
+void NotifyTrophy(int grade, std::string game, std::string name, std::vector<unsigned char> png);
+
 /// The menu is open or a text entry is shown: the game's input is held neutral.
 bool CapturesInput();
 
@@ -47,5 +52,8 @@ void SetTextEntry(bool active, const std::string& prompt, const std::string& tex
 bool SaveDataDialogOpen(const BbSaveDataDialogRequest& request);
 bool SaveDataDialogPoll(BbSaveDataDialogResult& result);
 void SaveDataDialogClose();
+
+/// Shows the locally-earned trophy notice in the game's window.
+void NotifyTrophy(int grade, const std::string& game, const std::string& name);
 
 } // namespace BbOverlay

@@ -29,6 +29,17 @@ int main(void) {
     assert(!runtime_memory_read_backing(UINTPTR_MAX-1,output,4));
     assert(!runtime_memory_read_backing(0x1000,NULL,1));
     assert(runtime_memory_read_backing(0,NULL,0));
+    unsigned char original[64],incoming[16];
+    memcpy(original,backing,sizeof(backing));
+    memset(incoming,0xee,sizeof(incoming));
+    assert(!runtime_memory_write_backing(0x1008,incoming,sizeof(incoming)));
+    assert(!memcmp(original,backing,sizeof(backing))); /* no prefix before reserved VMA */
+    assert(!runtime_memory_write_backing(UINTPTR_MAX-1,incoming,4));
+    assert(!runtime_memory_write_backing(0x1000,NULL,1));
+    assert(runtime_memory_write_backing(0,NULL,0));
+    vmas[1].kind=KIND_DIRECT;
+    assert(runtime_memory_write_backing(0x1008,incoming,sizeof(incoming)));
+    assert(!memcmp(backing+24,incoming,8) && !memcmp(backing,incoming+8,8));
     puts("Backing-view read/aliases/bounds: PASS");
     /* The actual region cache must retain a working set larger than eight maps,
      * yet reject cached entries after any VMA-table generation change. */

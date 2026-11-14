@@ -1,2 +1,2 @@
-# Unified diffs contain a single-space prefix on empty context lines.
-patches/fsr-vulkan-local-20261018.patch whitespace=-blank-at-eol
+# Keep patch files byte-exact (LF) so they apply on any checkout.
+*.patch -text

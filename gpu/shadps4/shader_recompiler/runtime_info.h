@@ -89,8 +89,15 @@ struct MotionVectors {
     /// the position array (vec4 per vertex; element 0 is scratch), fixed for the session.
     static inline u64 params_address = 0;
     static inline u64 positions_address = 0;
+    /// The emitted SPIR-V holds these stand-ins for the two addresses (params + 0..16 for the
+    /// two u32x4 halves of a record), so a cached shader does not depend on the session's
+    /// buffers; CompileSPV patches in the real values (PatchMotionAddresses).
+    static constexpr u64 ParamsPlaceholder = 0x5EC0DE0000000000ull;
+    static constexpr u64 PositionsPlaceholder = 0x5EC0DF0000000000ull;
     static constexpr u32 FlagStore = 1;
     static constexpr u32 FlagLoad = 2;
+    /// Uncharted: route GPU-skinned character motion into the temporal upscaler's velocity pass.
+    static inline bool stencil_gate = false;
 };
 
 struct HwLocalRuntimeInfo {
@@ -248,11 +255,30 @@ struct HwComputeRuntimeInfo {
     u32 shared_memory_size;
     std::array<u32, 3> workgroup_size;
     std::array<bool, 3> tgid_enable;
+    bool indirect; ///< bbport: dispatched indirectly (workgroup count in GPU memory)
 
     bool operator==(const HwComputeRuntimeInfo& other) const noexcept {
-        return workgroup_size == other.workgroup_size && tgid_enable == other.tgid_enable;
+        return workgroup_size == other.workgroup_size && tgid_enable == other.tgid_enable &&
+               indirect == other.indirect;
     }
 };
+
+/// bbport: how many workgroups of 256 threads one guest workgroup runs as (1 = unchanged).
+/// On NVIDIA a 1024-thread workgroup compiled to 64 registers per thread needs the whole register
+/// file of an SM (65536); the scheduler then intermittently rejects it under load
+/// (SKEDCHECK19_CTA_REGISTER_CONSUMPTION, device lost; the U1/U2 skinning shader above 55 FPS).
+/// 256 threads x 255 registers always fit. Only one-dimensional workgroups of shaders that do not
+/// share anything within the workgroup (`eligible`), dispatched directly (the workgroup count is
+/// multiplied when recording).
+inline u32 WorkgroupSplit(bool eligible, const HwComputeRuntimeInfo& cs) {
+    constexpr u32 SplitSize = 256;
+    const u32 x = cs.workgroup_size[0];
+    if (!eligible || cs.indirect || cs.workgroup_size[1] != 1 || cs.workgroup_size[2] != 1 ||
+        x <= SplitSize || x % SplitSize != 0) {
+        return 1;
+    }
+    return x / SplitSize;
+}
 
 /**
  * Stores information relevant to shader compilation sourced from liverpool registers.

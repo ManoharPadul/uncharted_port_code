@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 IFreemz (shadps4_dlss bridge), bbport contributors
 // SPDX-License-Identifier: MIT
 //
-// bbport_dlss.dll: the only part of the project that uses the NVIDIA DLSS (NGX) SDK. Built with
+// uncharted_dlss.dll: the only part of the project that uses the NVIDIA DLSS (NGX) SDK. Built with
 // MSVC (the SDK's libraries are MSVC only); the port loads it at run time.
 // Adapted from IFreemz/shadPS4-Bloodborne-DLSS-FSR (dlss_bridge).
 
@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <string>
 #include <vector>
@@ -34,6 +35,7 @@ struct State {
     NVSDK_NGX_FeatureCommonInfo common{};
     NVSDK_NGX_FeatureDiscoveryInfo discovery{};
     NVSDK_NGX_FeatureDiscoveryInfo discovery_fg{}; // Frame Generation
+    NVSDK_NGX_FeatureDiscoveryInfo discovery_nr{}; // Neural Rendering, NGX feature 18
     NVSDK_NGX_Parameter* capabilities{};
     NVSDK_NGX_Parameter* parameters{};
     NVSDK_NGX_Handle* feature{};
@@ -44,11 +46,21 @@ struct State {
     BbDlssgFeature fg_desc{};
     bool fg_device_supported{};
     int32_t fg_max_count{};
+    NVSDK_NGX_Parameter* nr_parameters{};
+    NVSDK_NGX_Handle* nr_feature{};
+    BbDlssNrFeature nr_desc{};
+    bool nr_requested{};
+    bool nr_device_supported{};
+    bool nr_available{};
+    bool nr_running{};
+    std::string nr_problem;
     // Extensions of both features, without duplicates.
     std::vector<VkExtensionProperties> instance_extensions, device_extensions;
+    std::vector<VkExtensionProperties> nr_instance_extensions, nr_device_extensions;
     VkDevice device{};
     bool configured{};
     bool initialized{};
+    bool dlss_available{};
 } state;
 
 template <typename... Args>
@@ -88,7 +100,28 @@ int32_t Configure(const wchar_t* dll_directory, const wchar_t* data_directory, B
     state.discovery.FeatureInfo = &state.common;
     state.discovery_fg = state.discovery;
     state.discovery_fg.FeatureID = NVSDK_NGX_Feature_FrameGeneration;
+    state.discovery_nr = state.discovery;
+    state.discovery_nr.FeatureID = static_cast<NVSDK_NGX_Feature>(18);
     state.configured = true;
+    return 1;
+}
+
+int32_t SetNeuralEnabled(int32_t enabled) {
+    state.nr_requested = enabled != 0;
+    state.nr_available = false;
+    state.nr_running = false;
+    state.nr_device_supported = false;
+    state.nr_problem.clear();
+    if (!state.nr_requested)
+        return 1;
+    std::error_code error;
+    const auto runtime = std::filesystem::path{state.dll_directory} / L"nvngx_dlssnr.dll";
+    if (!std::filesystem::is_regular_file(runtime, error)) {
+        state.nr_problem = "nvngx_dlssnr.dll is missing from the build bin folder";
+        Log(1, "DLSS-NR: %s", state.nr_problem.c_str());
+        return 0;
+    }
+    Log(0, "DLSS-NR: enabled; checking NGX feature 18 before Vulkan device creation");
     return 1;
 }
 
@@ -166,6 +199,104 @@ int32_t DeviceExtensions(VkInstance instance, VkPhysicalDevice physical, uint32_
     return 1;
 }
 
+int32_t NeuralInstanceExtensions(uint32_t* count, const VkExtensionProperties** extensions) {
+    if (!state.nr_requested || !count || !extensions || !state.nr_problem.empty())
+        return 0;
+    VkExtensionProperties* required{};
+    uint32_t required_count{};
+    const auto result = NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequirements(
+        &state.discovery_nr, &required_count, &required);
+    if (!Check("DLSS-NR instance extension query", result)) {
+        state.nr_problem = "NGX could not query DLSS-NR Vulkan instance requirements";
+        return 0;
+    }
+    // Keep this list separate from DLSS and Frame Generation so the caller can omit it entirely
+    // when the launcher switch is Off.
+    state.nr_instance_extensions.clear();
+    if (required_count)
+        state.nr_instance_extensions.assign(required, required + required_count);
+    *count = static_cast<uint32_t>(state.nr_instance_extensions.size());
+    *extensions = state.nr_instance_extensions.data();
+    return 1;
+}
+
+int32_t NeuralDeviceExtensions(VkInstance instance, VkPhysicalDevice physical, uint32_t* count,
+                               const VkExtensionProperties** extensions) {
+    if (!state.nr_requested || !count || !extensions || !state.nr_problem.empty())
+        return 0;
+    NVSDK_NGX_FeatureRequirement support{};
+    const auto support_result = NVSDK_NGX_VULKAN_GetFeatureRequirements(
+        instance, physical, &state.discovery_nr, &support);
+    if (NVSDK_NGX_FAILED(support_result)) {
+        Check("DLSS-NR feature 18 requirement query", support_result);
+        if (support_result == NVSDK_NGX_Result_FAIL_NotImplemented) {
+            // Some NGX feature-18 runtimes do not implement the generic requirement query.
+            // The Vulkan reference uses these optional extensions and confirms actual support
+            // with NGX initialization and CreateFeature(18), so keep that safe fallback path.
+            state.nr_device_extensions.clear();
+            state.nr_device_supported = true;
+            *count = 0;
+            *extensions = nullptr;
+            Log(1, "DLSS-NR: requirements query is not implemented; continuing with optional "
+                   "reference Vulkan extensions and checking support at feature creation");
+            return 1;
+        }
+        if (support_result == NVSDK_NGX_Result_FAIL_OutOfDate) {
+            state.nr_problem =
+                "NGX returned OutOfDate (0xBAD0000C): the NVIDIA driver or DLSS-NR feature library needs a newer compatible version";
+        } else {
+            char problem[128]{};
+            std::snprintf(problem, sizeof(problem),
+                          "NGX feature 18 requirement query failed (0x%08X)",
+                          static_cast<unsigned>(support_result));
+            state.nr_problem = problem;
+        }
+        Log(1, "DLSS-NR: unsupported: %s", state.nr_problem.c_str());
+        return 0;
+    }
+    if (support.FeatureSupported != NVSDK_NGX_FeatureSupportResult_Supported) {
+        char problem[160]{};
+        std::snprintf(problem, sizeof(problem),
+                      "NGX reports feature 18 unsupported (capability code 0x%X)",
+                      static_cast<unsigned>(support.FeatureSupported));
+        state.nr_problem = problem;
+        Log(1, "DLSS-NR: unsupported: %s", state.nr_problem.c_str());
+        return 0;
+    }
+    VkExtensionProperties* required{};
+    uint32_t required_count{};
+    const auto extension_result = NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements(
+        instance, physical, &state.discovery_nr, &required_count, &required);
+    if (!Check("DLSS-NR device extension query", extension_result)) {
+        if (extension_result == NVSDK_NGX_Result_FAIL_NotImplemented) {
+            state.nr_device_extensions.clear();
+            state.nr_device_supported = true;
+            *count = 0;
+            *extensions = nullptr;
+            Log(1, "DLSS-NR: device-extension query is not implemented; checking optional "
+                   "reference extensions and actual support at feature creation");
+            return 1;
+        }
+        state.nr_problem = "NGX could not query DLSS-NR Vulkan device requirements";
+        return 0;
+    }
+    state.nr_device_extensions.clear();
+    if (required_count)
+        state.nr_device_extensions.assign(required, required + required_count);
+    state.nr_device_supported = true;
+    *count = static_cast<uint32_t>(state.nr_device_extensions.size());
+    *extensions = state.nr_device_extensions.data();
+    Log(0, "DLSS-NR: NGX feature 18 requirements passed; Vulkan device extensions must be enabled");
+    return 1;
+}
+
+void FailNeural(const char* reason) {
+    state.nr_available = false;
+    state.nr_running = false;
+    state.nr_problem = reason ? reason : "NGX Neural Rendering failed";
+    Log(1, "DLSS-NR: %s", state.nr_problem.c_str());
+}
+
 int32_t Initialize(VkInstance instance, VkPhysicalDevice physical, VkDevice device,
                    PFN_vkGetInstanceProcAddr get_instance_proc,
                    PFN_vkGetDeviceProcAddr get_device_proc) {
@@ -179,37 +310,148 @@ int32_t Initialize(VkInstance instance, VkPhysicalDevice physical, VkDevice devi
         return 0;
     state.initialized = true;
     state.device = device;
-    if (!Check("Capability query", NVSDK_NGX_VULKAN_GetCapabilityParameters(&state.capabilities)))
-        return 0;
+    const bool capabilities_ready = Check(
+        "Capability query", NVSDK_NGX_VULKAN_GetCapabilityParameters(&state.capabilities));
     int available{}, needs_driver{};
-    NVSDK_NGX_Parameter_GetI(state.capabilities, NVSDK_NGX_Parameter_SuperSampling_Available,
-                             &available);
-    NVSDK_NGX_Parameter_GetI(state.capabilities,
-                             NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver, &needs_driver);
-    if (needs_driver) {
-        Log(1, "DLSS needs a newer NVIDIA driver");
-        return 0;
+    if (capabilities_ready) {
+        NVSDK_NGX_Parameter_GetI(state.capabilities, NVSDK_NGX_Parameter_SuperSampling_Available,
+                                 &available);
+        NVSDK_NGX_Parameter_GetI(state.capabilities,
+                                 NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver, &needs_driver);
     }
-    if (!available) {
+    state.dlss_available = capabilities_ready && available && !needs_driver;
+    if (needs_driver)
+        Log(1, "DLSS Super Resolution needs a newer NVIDIA driver");
+    else if (!state.dlss_available)
         Log(1, "DLSS Super Resolution is not available on this system");
-        return 0;
-    }
+    state.nr_available = state.nr_requested && state.nr_device_supported;
+    if (state.nr_available)
+        Log(0, "DLSS-NR: NGX initialized; feature 18 can be created (not active until evaluation succeeds)");
+    else if (state.nr_requested && state.nr_problem.empty())
+        FailNeural("NGX Neural Rendering feature 18 was not available at device initialization");
     int fg_available{}, fg_needs_driver{};
     unsigned fg_max{};
-    NVSDK_NGX_Parameter_GetI(state.capabilities, NVSDK_NGX_Parameter_FrameGeneration_Available,
-                             &fg_available);
-    NVSDK_NGX_Parameter_GetI(state.capabilities,
-                             NVSDK_NGX_Parameter_FrameGeneration_NeedsUpdatedDriver,
-                             &fg_needs_driver);
-    if (NVSDK_NGX_FAILED(NVSDK_NGX_Parameter_GetUI(
-            state.capabilities, NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax, &fg_max)))
-        fg_max = 1;
-    if (state.fg_device_supported && fg_available) {
+    if (capabilities_ready) {
+        NVSDK_NGX_Parameter_GetI(state.capabilities, NVSDK_NGX_Parameter_FrameGeneration_Available,
+                                 &fg_available);
+        NVSDK_NGX_Parameter_GetI(state.capabilities,
+                                 NVSDK_NGX_Parameter_FrameGeneration_NeedsUpdatedDriver,
+                                 &fg_needs_driver);
+        if (NVSDK_NGX_FAILED(NVSDK_NGX_Parameter_GetUI(
+                state.capabilities, NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax, &fg_max)))
+            fg_max = 1;
+    }
+    if (state.fg_device_supported && capabilities_ready && fg_available) {
         state.fg_max_count = static_cast<int32_t>(std::clamp(fg_max, 1u, 3u));
         Log(0, "Frame Generation available (up to %dx)", state.fg_max_count + 1);
     } else if (fg_needs_driver) {
         Log(1, "Frame Generation needs a newer NVIDIA driver");
     }
+    return state.dlss_available || state.nr_available;
+}
+
+int32_t SuperSamplingAvailable() {
+    return state.initialized && state.dlss_available;
+}
+
+int32_t NeuralAvailable() {
+    return state.nr_requested && state.initialized && state.nr_available;
+}
+
+const char* NeuralProblem() {
+    return state.nr_problem.empty() ? nullptr : state.nr_problem.c_str();
+}
+
+void NeuralRelease() {
+    if (state.nr_feature) {
+        NVSDK_NGX_VULKAN_ReleaseFeature(state.nr_feature);
+        state.nr_feature = nullptr;
+    }
+    if (state.nr_parameters) {
+        NVSDK_NGX_VULKAN_DestroyParameters(state.nr_parameters);
+        state.nr_parameters = nullptr;
+    }
+    state.nr_running = false;
+    state.nr_desc = {};
+}
+
+int32_t NeuralCreate(VkCommandBuffer command, const BbDlssNrFeature* desc) {
+    if (!NeuralAvailable() || !desc || !desc->width || !desc->height)
+        return 0;
+    NeuralRelease();
+    if (!Check("DLSS-NR parameter allocation",
+               NVSDK_NGX_VULKAN_GetCapabilityParameters(&state.nr_parameters)) ||
+        !state.nr_parameters) {
+        FailNeural("NGX could not allocate DLSS-NR parameters");
+        return 0;
+    }
+    NVSDK_NGX_Parameter_SetUI(state.nr_parameters, "DLSSNR.Enabled", 1);
+    NVSDK_NGX_Parameter_SetUI(state.nr_parameters, "DLSSNR.Width", desc->width);
+    NVSDK_NGX_Parameter_SetUI(state.nr_parameters, "DLSSNR.Height", desc->height);
+    NVSDK_NGX_Parameter_SetUI(state.nr_parameters, "CreationNodeMask", 1);
+    NVSDK_NGX_Parameter_SetUI(state.nr_parameters, "VisibilityNodeMask", 1);
+    NVSDK_NGX_Parameter_SetUI(state.nr_parameters, "DLSSNR.Hint.Render.Preset", 0);
+    NVSDK_NGX_Parameter_SetUI(state.nr_parameters, "DLSSNR.UICorrection", 1);
+    NVSDK_NGX_Parameter_SetVoidPointer(state.nr_parameters, "DLSSNR.ControlMask", nullptr);
+    const auto result = NVSDK_NGX_VULKAN_CreateFeature1(
+        state.device, command, static_cast<NVSDK_NGX_Feature>(18), state.nr_parameters,
+        &state.nr_feature);
+    if (!Check("DLSS-NR feature 18 creation", result) || !state.nr_feature) {
+        state.nr_feature = nullptr;
+        if (result == NVSDK_NGX_Result_FAIL_UnableToInitializeFeature) {
+            FailNeural("NGX returned UnableToInitializeFeature (0xBAD0000B): the DLSS-NR feature library could not be found or initialized; check nvngx_dlssnr.dll and driver compatibility");
+        } else if (result == NVSDK_NGX_Result_FAIL_OutOfDate) {
+            FailNeural("NGX returned OutOfDate (0xBAD0000C): the NVIDIA driver or DLSS-NR feature library needs a newer compatible version");
+        } else if (result == NVSDK_NGX_Result_FAIL_NotImplemented) {
+            FailNeural("NGX returned NotImplemented (0xBAD00012): the current runtime or driver does not implement DLSS-NR feature 18");
+        } else {
+            char problem[128]{};
+            std::snprintf(problem, sizeof(problem),
+                          "NGX could not create feature 18 (0x%08X); see the NGX/driver log",
+                          static_cast<unsigned>(result));
+            FailNeural(problem);
+        }
+        NeuralRelease();
+        return 0;
+    }
+    state.nr_desc = *desc;
+    Log(0, "DLSS-NR: created one Vulkan pass at %ux%u", desc->width, desc->height);
+    return 1;
+}
+
+NVSDK_NGX_Resource_VK Wrap(const BbDlssImage& image, bool writable);
+
+int32_t NeuralEvaluate(VkCommandBuffer command, const BbDlssNrEvaluate* evaluate) {
+    if (!NeuralAvailable() || !state.nr_feature || !state.nr_parameters || !evaluate)
+        return 0;
+    if (evaluate->width != state.nr_desc.width || evaluate->height != state.nr_desc.height) {
+        FailNeural("DLSS-NR render size changed without recreating the feature");
+        return 0;
+    }
+    auto color = Wrap(evaluate->color, false);
+    auto depth = Wrap(evaluate->depth, false);
+    auto motion = Wrap(evaluate->motion, false);
+    auto output = Wrap(evaluate->output, true);
+    NVSDK_NGX_Parameter_SetVoidPointer(state.nr_parameters, "DLSSNR.Color", &color);
+    NVSDK_NGX_Parameter_SetVoidPointer(state.nr_parameters, "DLSSNR.Depth", &depth);
+    NVSDK_NGX_Parameter_SetVoidPointer(state.nr_parameters, "DLSSNR.MVec", &motion);
+    NVSDK_NGX_Parameter_SetVoidPointer(state.nr_parameters, "DLSSNR.Output", &output);
+    NVSDK_NGX_Parameter_SetUI(state.nr_parameters, "DLSSNR.Enabled", 1);
+    NVSDK_NGX_Parameter_SetUI(state.nr_parameters, "DLSSNR.Width", evaluate->width);
+    NVSDK_NGX_Parameter_SetUI(state.nr_parameters, "DLSSNR.Height", evaluate->height);
+    NVSDK_NGX_Parameter_SetUI(state.nr_parameters, "DLSSNR.DepthInverted",
+                              evaluate->depth_inverted ? 1u : 0u);
+    NVSDK_NGX_Parameter_SetUI(state.nr_parameters, "DLSSNR.Reset", evaluate->reset ? 1u : 0u);
+    NVSDK_NGX_Parameter_SetF(state.nr_parameters, "DLSSNR.MVecScaleX", evaluate->motion_scale_x);
+    NVSDK_NGX_Parameter_SetF(state.nr_parameters, "DLSSNR.MVecScaleY", evaluate->motion_scale_y);
+    NVSDK_NGX_Parameter_SetVoidPointer(state.nr_parameters, "DLSSNR.ControlMask", nullptr);
+    const auto result = NVSDK_NGX_VULKAN_EvaluateFeature(command, state.nr_feature,
+                                                         state.nr_parameters, nullptr);
+    if (!Check("DLSS-NR evaluation", result)) {
+        FailNeural("NGX rejected the DLSS-NR frame inputs; the game image was left unchanged");
+        return 0;
+    }
+    state.nr_running = true;
     return 1;
 }
 
@@ -230,13 +472,19 @@ int32_t CreateFeature(VkCommandBuffer command, const BbDlssFeature* desc) {
     ReleaseFeature();
     if (!Check("Parameter allocation", NVSDK_NGX_VULKAN_AllocateParameters(&state.parameters)))
         return 0;
+    // Prefer the transformer-based K preset over NGX's driver-dependent default. A nonzero
+    // descriptor value still lets a caller explicitly request another supported preset.
+    const uint32_t render_preset =
+        desc->preset == NVSDK_NGX_DLSS_Hint_Render_Preset_Default
+            ? static_cast<uint32_t>(NVSDK_NGX_DLSS_Hint_Render_Preset_K)
+            : desc->preset;
     for (const char* key : {NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA,
                             NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality,
                             NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced,
                             NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance,
                             NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance,
                             NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality})
-        NVSDK_NGX_Parameter_SetUI(state.parameters, key, desc->preset);
+        NVSDK_NGX_Parameter_SetUI(state.parameters, key, render_preset);
     static constexpr std::array qualities{
         NVSDK_NGX_PerfQuality_Value_DLAA, NVSDK_NGX_PerfQuality_Value_MaxQuality,
         NVSDK_NGX_PerfQuality_Value_Balanced, NVSDK_NGX_PerfQuality_Value_MaxPerf,
@@ -259,8 +507,10 @@ int32_t CreateFeature(VkCommandBuffer command, const BbDlssFeature* desc) {
         return 0;
     }
     state.feature_desc = *desc;
-    Log(0, "DLSS %ux%u -> %ux%u, quality %d, preset %u%s", desc->input_width, desc->input_height,
-        desc->output_width, desc->output_height, desc->quality, desc->preset,
+    Log(0, "DLSS %ux%u -> %ux%u, quality %d, preset %s (%u)%s", desc->input_width,
+        desc->input_height, desc->output_width, desc->output_height, desc->quality,
+        render_preset == NVSDK_NGX_DLSS_Hint_Render_Preset_K ? "K" : "custom",
+        static_cast<unsigned>(render_preset),
         desc->hdr ? ", HDR input" : "");
     return 1;
 }
@@ -427,6 +677,8 @@ int32_t FrameGenEvaluate(VkCommandBuffer command, const BbDlssgEvaluate* evaluat
 void Shutdown() {
     FrameGenRelease();
     ReleaseFeature();
+    if (state.nr_requested)
+        NeuralRelease();
     if (state.capabilities) {
         NVSDK_NGX_VULKAN_DestroyParameters(state.capabilities);
         state.capabilities = nullptr;
@@ -436,12 +688,17 @@ void Shutdown() {
         state.initialized = false;
         state.device = VK_NULL_HANDLE;
     }
+    state.dlss_available = false;
+    state.nr_available = false;
+    state.nr_device_supported = false;
 }
 
 const BbDlssApi api{BBPORT_DLSS_BRIDGE_ABI, Configure,        InstanceExtensions, DeviceExtensions,
                     Initialize,             CreateFeature,    Evaluate,           ReleaseFeature,
                     Shutdown,               FrameGenMaxCount, FrameGenCreate,     FrameGenEvaluate,
-                    FrameGenRelease};
+                    FrameGenRelease,         SetNeuralEnabled, NeuralInstanceExtensions,
+                    NeuralDeviceExtensions,  SuperSamplingAvailable, NeuralAvailable,
+                    NeuralProblem,           NeuralCreate, NeuralEvaluate, NeuralRelease};
 
 } // namespace
 

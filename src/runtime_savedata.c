@@ -68,7 +68,7 @@ _Static_assert(sizeof(MemorySync)==40,"OrbisSaveDataMemorySync layout");
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static int initialized;
 static char title_id[16]="UNKNOWN";
-static struct { int used; char host[700], meta[700]; } slots[SLOTS];
+static struct { int used, writable; char host[700], meta[700]; } slots[SLOTS];
 static char memory_path[720];
 static uint64_t memory_size;
 static size_t mounts_done, memory_writes;
@@ -171,22 +171,21 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32
         if (!slots[i].used && slot<0) slot=i;
     }
     if (slot<0) { pthread_mutex_unlock(&lock); return ERR_MOUNT_FULL; }
-    if (!exists && (make_dirs(host) || make_dirs(meta))) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
+    char point[32];
+    snprintf(point,sizeof(point),"/savedata%d",slot&15);
+    /* The mount point must exist in the file layer before the game is told it is mounted. */
+    if (runtime_file_mount(point,host)) { pthread_mutex_unlock(&lock); return ERR_MOUNT_FULL; }
+    if (!exists && (make_dirs(host) || make_dirs(meta))) {
+        runtime_file_unmount(point); pthread_mutex_unlock(&lock); return ERR_INTERNAL;
+    }
     if (!exists) { Param empty={0}; write_param(meta,&empty); }
     slots[slot].used=1;
+    slots[slot].writable=!(mode & MODE_RDONLY);
     snprintf(slots[slot].host,sizeof(slots[slot].host),"%s",host);
     snprintf(slots[slot].meta,sizeof(slots[slot].meta),"%s",meta);
     memset(result,0,sizeof(*result));
-    char point[32];
-    snprintf(point,sizeof(point),"/savedata%d",slot&15);
     memcpy(result->point.data,point,strlen(point)+1);
     result->status=exists ? 0 : 1; /* CREATED */
-    if (exists) {
-        /* Uncharted titles reuse guest and GPU-backed scene state across save loads and writable resume/save
-         * mounts. Synchronize before either kind of existing slot is attached, not just MODE_RDONLY. */
-        unchartedport_savedata_handoff();
-    }
-    runtime_file_mount(result->point.data,host);
     ++mounts_done;
     pthread_mutex_unlock(&lock);
     printf("Runtime: save data '%s' mounted at %s (%s%s)\n",dir->data,result->point.data,
@@ -210,7 +209,7 @@ static ABI int32_t save_umount(const MountPoint *point) {
     if (!initialized) return ERR_NOT_INITIALIZED;
     pthread_mutex_lock(&lock);
     int slot=slot_of(point);
-    if (slot>=0) { runtime_file_unmount(point->data); slots[slot].used=0; }
+    if (slot>=0) { runtime_file_unmount(point->data); slots[slot].used=slots[slot].writable=0; }
     pthread_mutex_unlock(&lock);
     return slot>=0 ? 0 : ERR_NOT_FOUND;
 }
@@ -539,5 +538,19 @@ static const RuntimeExport exports[]={
     {"sceSaveDataRestoreLoadSaveDataMemory",memory_restore_after_load},
 };
 uintptr_t runtime_savedata_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
+/* A save is in progress while a directory is mounted for writing (the game writes its files
+ * between mount and unmount); SaveDataMemory writes hold the lock. Waits up to timeout_ms for
+ * neither: 0 nothing was in progress, 1 it finished, -1 still in progress at the timeout. */
+int runtime_savedata_wait_idle(unsigned timeout_ms) {
+    for (unsigned waited_ms=0;;waited_ms+=20) {
+        int writing=0;
+        pthread_mutex_lock(&lock);
+        for (int i=0;i<SLOTS;++i) writing+=slots[i].used && slots[i].writable;
+        pthread_mutex_unlock(&lock);
+        if (!writing) return waited_ms ? 1 : 0;
+        if (waited_ms>=timeout_ms) return -1;
+        usleep(20000);
+    }
+}
 void runtime_savedata_report(void) { printf("Runtime: save data mounts=%zu, memory writes=%zu\n",mounts_done,memory_writes); }
 

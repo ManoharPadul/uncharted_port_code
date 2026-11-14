@@ -12,6 +12,7 @@
 typedef unsigned long long sigjmp_buf[32];
 extern "C" __attribute__((returns_twice)) int bb_setjmp(sigjmp_buf buffer);
 #define sigsetjmp(buffer, save) bb_setjmp(buffer)
+extern "C" [[noreturn]] void bb_longjmp(sigjmp_buf buffer, int value);
 #endif
 
 extern "C" std::uint64_t runtime_disabled_optimizations;
@@ -69,6 +70,8 @@ enum : std::uint64_t {
     // when nothing moves. Static-camera flicker of railings/window bars p99.9 -45% (2026-10-03).
     TaaKeepNearerHistory = 1ull << 55,
     SceneMipBias = 1ull << 57, ///< negative LOD bias of G-buffer samplers at reduced scene sizes
+    /// One upscaler frame start per frame (Uncharted draws twice into its display buffer).
+    OneFrameStart = 1ull << 59,
     // Bits 20-29 are used as raw debug toggles by the camera/object motion and the upscaler.
 };
 inline bool Disabled(std::uint64_t bit) {
@@ -120,6 +123,36 @@ struct Timer {
         total.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now() - start)
                             .count(),
+                        std::memory_order_relaxed);
+    }
+};
+/// The address-range clamp runs tens of thousands of times per frame. Sample its timing to
+/// keep BB_FRAME_STATS from putting a clock read on every resource bind; call counts stay exact.
+struct SampledTimer {
+    static constexpr std::uint64_t SamplePeriod = 64;
+    std::atomic<std::uint64_t>& total;
+    std::chrono::steady_clock::time_point start{};
+    bool sampled = false;
+
+    explicit SampledTimer(std::atomic<std::uint64_t>& total_) : total{total_} {
+        if (!enabled) {
+            return;
+        }
+        static thread_local std::uint32_t sequence = 0;
+        sampled = (sequence++ % SamplePeriod) == 0;
+        if (sampled) {
+            start = std::chrono::steady_clock::now();
+        }
+    }
+
+    ~SampledTimer() {
+        if (!sampled) {
+            return;
+        }
+        const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now() - start)
+                                 .count();
+        total.fetch_add(static_cast<std::uint64_t>(elapsed) * SamplePeriod,
                         std::memory_order_relaxed);
     }
 };

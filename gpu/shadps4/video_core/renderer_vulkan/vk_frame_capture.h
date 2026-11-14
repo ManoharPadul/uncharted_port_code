@@ -15,9 +15,13 @@
 
 namespace VideoCore {
 struct ImageInfo;
-}
+struct Image;
+struct Buffer;
+} // namespace VideoCore
 
 namespace Vulkan {
+
+class Runtime;
 
 class FrameCapture {
 public:
@@ -45,6 +49,23 @@ public:
     static void Buffer(u64 stage_hash, u32 slot, VAddr address, const void* data, u64 size,
                         bool bound_copy = false);
     static void Note(const char* text);
+    /// Opt-in bounded GPU snapshots; host output only, never published to guest memory.
+    static void GpuImage(u64 shader, u32 slot, VideoCore::Image& image, u32 mip, Runtime& runtime);
+    static void GpuBuffer(u64 shader, u32 slot, VAddr guest, const VideoCore::Buffer* buffer,
+                          u64 offset, u64 size, Runtime& runtime);
+
+    /// Window thread, F10 with BB_TEXTURE_DUMP=1: records the frames between the next flips and
+    /// saves every texture they sample (mip 0 as .dds) next to the pass list, in
+    /// <user>/texture_dump/<time>/.
+    static void ArmTextureDump();
+    /// GPU thread, for each sampled texture: the copy for ArmTextureDump while recording.
+    static void DumpTexture(Runtime& runtime, VideoCore::Image& image);
+
+    /// BB_ICON_COLLECT=1: each compressed picture that a pass drawing into a display buffer
+    /// samples (the HUD and button prompts) is saved once, in <user>/button_icons, to add new
+    /// prompts to button_prompts.cpp. Those draws then skip the texture binding helper and memo.
+    static bool CollectingIcons();
+    static void CollectIcon(Runtime& runtime, VideoCore::Image& image);
 
 private:
     enum : u32 { Idle, Armed, Recording };

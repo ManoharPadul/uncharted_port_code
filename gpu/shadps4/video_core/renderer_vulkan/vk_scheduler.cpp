@@ -16,6 +16,7 @@
 
 #include "bbport_copy.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+#include "video_core/landing_gate.h"
 #include "bbport_toggles.h"
 #include "common/assert.h"
 #include "common/debug.h"
@@ -28,6 +29,11 @@
 namespace Vulkan {
 
 std::mutex Scheduler::submit_mutex;
+static thread_local bool on_recorder_thread = false;
+
+bool Scheduler::OnRecorderThread() {
+    return on_recorder_thread;
+}
 
 extern void (*g_gpu_stall_report)();
 bool (*g_draw_pipe_busy)() = nullptr;
@@ -237,18 +243,34 @@ std::unique_ptr<RecordChunk> Scheduler::AcquireChunk() {
     return chunk;
 }
 
-void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
+void Scheduler::SignalAfterHostCopies(std::function<void()> signal, u64 landing_seq,
+                                      bool off_recorder) {
     if (!IsRecordingDeferred()) {
         WaitHostCopies();
+        if (VideoCore::LandingGate::Active()) {
+            WaitDeferredSignals();
+        }
+        VideoCore::LandingGate::Wait(landing_seq);
         signal();
         return;
     }
     BbCopy::FlushBatch();
     deferred_signals_issued.fetch_add(1, std::memory_order_relaxed);
-    Record([signal = std::move(signal), done = deferred_signals_done](vk::CommandBuffer) mutable {
-        BbCopy::AfterCopies([signal = std::move(signal), done = std::move(done)] {
-            signal();
-            done->fetch_add(1, std::memory_order_release);
+    Record([signal = std::move(signal), done = deferred_signals_done, landing_seq,
+            off_recorder](vk::CommandBuffer) mutable {
+        BbCopy::AfterCopies([signal = std::move(signal), done = std::move(done), landing_seq,
+                             off_recorder] {
+            auto fire = [signal = std::move(signal), done = std::move(done)] {
+                signal();
+                done->fetch_add(1, std::memory_order_release);
+            };
+            // A signal behind deferred raycaster copies waits for them on the landing thread:
+            // this thread must not block (submissions wait for the copy threads).
+            if (off_recorder) {
+                VideoCore::LandingGate::Post(landing_seq, std::move(fire));
+            } else {
+                VideoCore::LandingGate::Run(landing_seq, std::move(fire));
+            }
         });
     });
     KickRecording(true);
@@ -263,6 +285,9 @@ void Scheduler::WaitDeferredSignals() {
     BbStats::WaitTimer timer{BbStats::host_copies_wait_ns};
     KickRecording(true);
     while (deferred_signals_done->load(std::memory_order_acquire) < issued) {
+        if (VideoCore::LandingGate::Stopped()) {
+            break; // shutdown: the labels waiting on the landing thread were dropped
+        }
         // Helps the copy threads the signals wait for.
         BbCopy::WaitAsync();
         std::this_thread::yield();
@@ -329,6 +354,7 @@ void Scheduler::SyncRecording() {
 
 void Scheduler::RecorderThread(std::stop_token stoken) {
     Common::SetCurrentThreadName("bb:VkRecorder");
+    on_recorder_thread = true;
     while (true) {
         // Spin briefly before sleeping: the next chunk usually follows within microseconds,
         // and a sleeping recorder costs the GPU thread a wake-up syscall per kick. With few
@@ -455,6 +481,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     std::scoped_lock lk{submit_mutex};
     // bbport: BB_SUBMIT_THREADS=1 names each thread that submits through this scheduler (once).
     static const bool submit_threads = std::getenv("BB_SUBMIT_THREADS") != nullptr;
+#ifdef _WIN32
     if (submit_threads) {
         static std::mutex seen_mutex;
         static std::vector<std::pair<const Scheduler*, u32>> seen;
@@ -492,6 +519,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
             std::printf("\n");
         }
     }
+#endif
     const u64 signal_value = work_semaphore.NextTick();
 
 #if TRACY_GPU_ENABLED
@@ -553,7 +581,10 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     }
     ImGui::Core::TextureManager::Submit();
     auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
-    ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
+    if (submit_result == vk::Result::eErrorDeviceLost) {
+        std::printf("Device lost during submit\n");
+        DeviceLost(instance.GetDevice());
+    }
 
     work_semaphore.Refresh();
     AllocateWorkerCommandBuffers();

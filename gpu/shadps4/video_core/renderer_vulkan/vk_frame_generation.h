@@ -5,7 +5,7 @@
 // upscaler runs, before the game's post-processing (BeginCapture), from the scene depth and
 // the camera of the game's velocity pass (Uncharted, CameraMotion::VelocityMode).
 //  - FSR 3.1 frame interpolation (FireBurn/FSR-Vulkan, native Vulkan): any GPU, 2x.
-//  - DLSS Frame Generation (bbport_dlss.dll with nvngx_dlssg.dll): GeForce RTX 40 2x,
+//  - DLSS Frame Generation (uncharted_dlss.dll with nvngx_dlssg.dll): GeForce RTX 40 2x,
 //    RTX 50 up to 4x.
 
 #pragma once

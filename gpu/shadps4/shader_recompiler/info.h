@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <span>
 #include <vector>
 #include <boost/container/static_vector.hpp>
@@ -75,6 +76,9 @@ struct InfoPersistent {
     bool has_fetch_shader{};
     bool has_bitwise_xor{};
     bool uses_dma{};
+    /// bbport: a compute shader whose workgroups may run as smaller ones (no shared memory, no
+    /// workgroup barriers, no workgroup index); see WorkgroupSplit in runtime_info.h.
+    bool cs_split_eligible{};
 
     InfoPersistent() = default;
     InfoPersistent(HwStage hw_stage_, SwStage sw_stage_, u64 pgm_hash_)
@@ -82,6 +86,13 @@ struct InfoPersistent {
 };
 
 struct Info : InfoPersistent {
+    struct PreWalkHook {
+        void* owner;
+        bool (*run)(void*, const Info&);
+    };
+    // Installed only for the opt-in SRT candidate. The owner joins speculative
+    // workers before destroying this hook. False fatally stops a walk after sync failure.
+    static inline std::atomic<const PreWalkHook*> pre_walk_hook{nullptr};
     struct AttributeFlags {
         bool Get(IR::Attribute attrib, u32 comp = 0) const {
             return flags[Index(attrib)] & (1 << comp);
@@ -171,8 +182,10 @@ struct Info : InfoPersistent {
         VAddr pgm_base;
     };
     static constexpr u32 MaxUdSnapshots = 6;
-    static inline thread_local UdSnapshot ud_snapshots[MaxUdSnapshots];
-    static inline thread_local u32 num_ud_snapshots = 0;
+    // constinit (perf7): constant-initialized, so no thread-local init routine is needed; with
+    // LTO on MinGW, the one referenced from other units was dropped (undefined symbol at link).
+    static inline constinit thread_local UdSnapshot ud_snapshots[MaxUdSnapshots]{};
+    static inline constinit thread_local u32 num_ud_snapshots = 0;
 
     const UdSnapshot* Snapshot() const noexcept {
         for (u32 i = 0; i < num_ud_snapshots; ++i) {
@@ -242,6 +255,11 @@ struct Info : InfoPersistent {
         ASSERT(user_data.size() <= NUM_USER_DATA_REGS);
         std::memcpy(flattened_ud_buf.data(), user_data.data(), user_data.size_bytes());
         if (srt_info.walker_func) {
+            if (const auto* hook = pre_walk_hook.load(std::memory_order_acquire);
+                hook && !hook->run(hook->owner, *this)) {
+                UNREACHABLE_MSG("SRT pre-walk synchronization failed for shader {:#016x}; "
+                                "cannot consume unresolved resource tables", pgm_hash);
+            }
             srt_info.walker_func(user_data.data(), flattened_ud_buf.data());
         }
     }

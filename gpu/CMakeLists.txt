@@ -1,7 +1,14 @@
 # bbport GPU library: shadPS4 video core + shader recompiler + Gnm/VideoOut
 # drivers, adapted to the native_probe runtime through shims in shim/.
 cmake_minimum_required(VERSION 3.24)
-project(unchartedgpu LANGUAGES C CXX)
+project(bbgpu LANGUAGES C CXX)
+# Newer libc++ (clang 21+) no longer includes these transitively; the shadPS4, sirit and FFX
+# sources rely on them (std::abort, _countof, swprintf_s, log2, placement new, ...).
+if(WIN32)
+    foreach(header cstdlib cstring cstdio cstdint cmath cwchar new limits utility algorithm)
+        add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include ${header}>")
+    endforeach()
+endif()
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -27,7 +34,35 @@ if (BB_LTO)
         message(WARNING "LTO unavailable: ${bb_ipo_error}")
     endif()
 endif()
-if (BB_PGO STREQUAL "generate")
+if (BB_PGO MATCHES "^(generate|use)$" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # Functions local to a file (static, lambdas, anonymous namespaces, coroutine parts: a fifth
+    # of the profile, command processor included) are named in the profile with their source
+    # path. Without this the path holds the checkout's folder, so a profile recorded in one
+    # folder missed all of them in any other (another worktree, the GitHub runner). The leading
+    # folders up to the repository go: names read "gpu/...;f" or "src/...;f" everywhere.
+    get_filename_component(bb_repo_root "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+    string(REGEX MATCHALL "/" bb_repo_seps "${bb_repo_root}/")
+    list(LENGTH bb_repo_seps bb_repo_depth)
+    add_compile_options("SHELL:-mllvm -static-func-strip-dirname-prefix=${bb_repo_depth}")
+endif()
+if (BB_PGO STREQUAL "generate" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # perf7, clang (Windows): IR instrumentation; the profile goes where LLVM_PROFILE_FILE says and is
+    # written every 30 s by bbgpu.cpp (the game often ends without the exit-time write). Atomic
+    # counters: several threads run the same code.
+    add_compile_options(-fprofile-generate -fprofile-update=atomic)
+    add_link_options(-fprofile-generate)
+    add_compile_definitions(BB_PGO_GENERATE BB_PGO_CLANG)
+elseif (BB_PGO STREQUAL "use" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # perf7, clang: the merged profile (llvm-profdata merge -o pgo/merged.profdata pgo/*.profraw).
+    # Functions changed since the profile keep the normal optimization. The IR profile's pass
+    # names each function whose code changed ("hash mismatch") or that is new ("no profile
+    # data"): build.sh counts them, so the build tells when the profile is due again. Warnings
+    # only, never errors.
+    add_compile_options(-fprofile-use=${BB_PGO_DIR}/merged.profdata
+                        "SHELL:-mllvm -pgo-warn-missing-function"
+                        -Wbackend-plugin -Wno-error=backend-plugin
+                        -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled)
+elseif (BB_PGO STREQUAL "generate")
     # Atomic counters: the GPU, recording, preparation and copy threads run the same code.
     add_compile_options(-fprofile-generate=${BB_PGO_DIR} -fprofile-update=atomic)
     add_link_options(-fprofile-generate=${BB_PGO_DIR})
@@ -41,7 +76,6 @@ elseif (BB_PGO STREQUAL "use")
 endif()
 
 find_package(Vulkan REQUIRED)
-find_package(PNG REQUIRED)
 find_package(fmt REQUIRED)
 find_package(Boost REQUIRED)
 # bbport (Windows): MSYS2 has no magic_enum/miniz packages; the submodules are used instead.
@@ -64,6 +98,7 @@ endif()
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(XXHASH REQUIRED IMPORTED_TARGET libxxhash)
 pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
+pkg_check_modules(PNG REQUIRED IMPORTED_TARGET libpng)
 if (NOT WIN32)
     pkg_check_modules(X11 REQUIRED IMPORTED_TARGET x11)
 endif()
@@ -113,10 +148,6 @@ add_host_shader(fault_buffer_process.comp fault_buffer_process_comp)
 add_host_shader(fs_tri.vert fs_tri_vert)
 add_host_shader(fsr.comp fsr_easu_comp SAMPLE_EASU=1)
 add_host_shader(fsr.comp fsr_rcas_comp SAMPLE_RCAS=1)
-add_host_shader(u3_exposure_adaptation.comp u3_exposure_adaptation_comp)
-add_host_shader(u3_exposure_reduction.comp u3_exposure_reduction_comp)
-add_host_shader(u3_luminance_average.comp u3_luminance_average_comp)
-add_host_shader(u3_prefix_average.comp u3_prefix_average_comp)
 add_host_shader(post_process.frag post_process_frag)
 add_host_shader(camera_motion.comp camera_motion_comp)
 add_host_shader(upscale_merge.comp upscale_merge_comp)
@@ -149,23 +180,27 @@ set(COMMON
 file(GLOB AVPLAYER CONFIGURE_DEPENDS shadps4/core/libraries/avplayer/*.cpp)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
 file(GLOB SHIM_SOURCES CONFIGURE_DEPENDS shim/*.cpp shim/*/*.cpp)
-# Windows: a DLL cannot leave the runtime_* symbols for uncharted-runtime.exe to resolve, so the
+# Windows: a DLL cannot leave the runtime_* symbols for bb-probe.exe to resolve, so the
 # library is static there and linked into the executable.
 if (WIN32)
     set(BBGPU_KIND STATIC)
 else()
     set(BBGPU_KIND SHARED)
 endif()
-add_library(unchartedgpu ${BBGPU_KIND} ${VIDEO_CORE} ${RECOMPILER} ${COMMON} ${SHIM_SOURCES}
+add_library(bbgpu ${BBGPU_KIND} ${VIDEO_CORE} ${RECOMPILER} ${COMMON} ${SHIM_SOURCES}
     shadps4/core/libraries/gnmdriver/gnmdriver.cpp
     shadps4/core/libraries/videoout/driver.cpp shadps4/core/libraries/videoout/video_out.cpp
     shadps4/core/libraries/kernel/equeue.cpp ${AVPLAYER}
     shadps4/core/libraries/videodec/video_utils.cpp
     shadps4/core/libraries/videodec/videodec2.cpp shadps4/core/libraries/videodec/videodec2_impl.cpp)
-add_dependencies(unchartedgpu host_shaders)
+add_dependencies(bbgpu host_shaders)
 # bbport co-op: PS4 network and PSN libraries with the shadNet client, from shadp2p
 # (github.com/Wozzardman/shadp2p, GPL-2.0), for private Bloodborne co-op servers.
-find_package(Protobuf CONFIG REQUIRED)
+find_package(Protobuf CONFIG QUIET)
+if (NOT Protobuf_FOUND)
+    # distributions with protobuf 3.x (Debian) ship no CMake package.
+    find_package(Protobuf REQUIRED)
+endif()
 set(SHADNET_PROTO_OUT "${CMAKE_CURRENT_BINARY_DIR}/shadnet_proto_gen")
 file(MAKE_DIRECTORY "${SHADNET_PROTO_OUT}")
 add_custom_command(
@@ -192,12 +227,14 @@ target_link_libraries(bbnet PRIVATE OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB)
 if (WIN32)
     target_sources(bbnet PRIVATE third_party/wepoll/wepoll.c)
     target_include_directories(bbnet PRIVATE third_party/wepoll)
+endif()
     find_path(MINIUPNPC_INCLUDE miniupnpc.h PATH_SUFFIXES miniupnpc REQUIRED)
     find_library(MINIUPNPC_LIBRARY NAMES libminiupnpc.a miniupnpc REQUIRED)
     target_include_directories(bbnet PRIVATE "${MINIUPNPC_INCLUDE}")
+if (WIN32)
     target_compile_definitions(bbnet PRIVATE MINIUPNP_STATICLIB)
-    target_link_libraries(bbnet PRIVATE "${MINIUPNPC_LIBRARY}")
 endif()
+    target_link_libraries(bbnet PRIVATE "${MINIUPNPC_LIBRARY}")
 target_compile_definitions(bbnet PRIVATE BOOST_ASIO_STANDALONE NDEBUG)
 target_compile_options(bbnet PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
 target_link_libraries(bbnet PUBLIC Vulkan::Headers fmt::fmt Boost::headers magic_enum::magic_enum
@@ -208,40 +245,39 @@ if (WIN32)
         $<$<COMPILE_LANGUAGE:CXX>:-include ${CMAKE_CURRENT_SOURCE_DIR}/shim/bb_win_compat.h>)
     target_link_libraries(bbnet PUBLIC ws2_32 iphlpapi bcrypt crypt32)
 endif()
-target_link_libraries(unchartedgpu PUBLIC bbnet)
+target_link_libraries(bbgpu PUBLIC bbnet)
 # In-game settings menu: Dear ImGui (third_party/imgui, MIT) with its Vulkan backend, and an
 # embedded Cyrillic font (third_party/fonts).
-target_sources(unchartedgpu PRIVATE third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp
+target_sources(bbgpu PRIVATE third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp
     third_party/imgui/imgui_tables.cpp third_party/imgui/imgui_widgets.cpp
     third_party/imgui/backends/imgui_impl_vulkan.cpp)
-target_include_directories(unchartedgpu PRIVATE third_party/imgui third_party/imgui/backends)
-target_compile_definitions(unchartedgpu PRIVATE IMGUI_IMPL_VULKAN_NO_PROTOTYPES
+target_include_directories(bbgpu PRIVATE third_party/imgui third_party/imgui/backends)
+target_compile_definitions(bbgpu PRIVATE IMGUI_IMPL_VULKAN_NO_PROTOTYPES
     BB_FONT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/DejaVuSans.ttf")
 set_source_files_properties(shim/bbport_overlay.cpp PROPERTIES
     OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/DejaVuSans.ttf)
-target_include_directories(unchartedgpu PRIVATE shim shadps4 ${SHADER_INCLUDE} third_party/gcn/include third_party/half/include)
-target_compile_definitions(unchartedgpu PRIVATE BOOST_ASIO_STANDALONE NDEBUG)
-target_compile_options(unchartedgpu PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
-# Runtime symbols (runtime_memory_*, runtime_process_*) resolve against uncharted-runtime.
+target_include_directories(bbgpu PRIVATE shim shadps4 ${SHADER_INCLUDE} third_party/gcn/include third_party/half/include)
+target_compile_definitions(bbgpu PRIVATE BOOST_ASIO_STANDALONE NDEBUG)
+target_compile_options(bbgpu PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
+# Runtime symbols (runtime_memory_*, runtime_process_*) resolve against bb-probe.
 if (NOT WIN32)
-    target_link_options(unchartedgpu PRIVATE -Wl,--allow-shlib-undefined)
+    target_link_options(bbgpu PRIVATE -Wl,--allow-shlib-undefined)
 endif()
-target_link_libraries(unchartedgpu PRIVATE ffx-vulkan::portable ffx-vulkan::fsr4-v07-vulkan
+target_link_libraries(bbgpu PRIVATE ffx-vulkan::portable ffx-vulkan::fsr4-v07-vulkan
     ffx-vulkan::fsr3-vk-framegeneration-3.1.6)
-target_link_libraries(unchartedgpu PUBLIC Vulkan::Headers PNG::PNG fmt::fmt Boost::headers magic_enum::magic_enum
-    tsl::robin_map GPUOpen::VulkanMemoryAllocator PkgConfig::XXHASH PkgConfig::SDL3 PkgConfig::FFMPEG miniz::miniz Zydis::Zydis sirit)
+target_link_libraries(bbgpu PUBLIC Vulkan::Headers fmt::fmt Boost::headers magic_enum::magic_enum
+    tsl::robin_map GPUOpen::VulkanMemoryAllocator PkgConfig::XXHASH PkgConfig::SDL3 PkgConfig::PNG PkgConfig::FFMPEG miniz::miniz Zydis::Zydis sirit)
 if (WIN32)
     # Guest code is entered with the System V ABI; NOMINMAX/WIN32_LEAN_AND_MEAN keep
     # <windows.h> out of the way of std::min/max and the Vulkan/SDL headers.
-    target_compile_definitions(unchartedgpu PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
-    target_compile_options(unchartedgpu PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/shim/bb_win_compat.h)
-    target_include_directories(unchartedgpu PRIVATE third_party/xbyak)
-    target_link_libraries(unchartedgpu PUBLIC Vulkan::Vulkan ws2_32 bcrypt ntdll synchronization winmm)
-    set_target_properties(unchartedgpu PROPERTIES OUTPUT_NAME unchartedgpu)
+    target_compile_definitions(bbgpu PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_options(bbgpu PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/shim/bb_win_compat.h)
+    target_include_directories(bbgpu PRIVATE third_party/xbyak)
+    target_link_libraries(bbgpu PUBLIC Vulkan::Vulkan ws2_32 bcrypt ntdll synchronization winmm)
 else()
-    target_link_libraries(unchartedgpu PUBLIC PkgConfig::X11)
-    # Keep the established Linux runtime soname while using Uncharted-facing target names.
-    set_target_properties(unchartedgpu PROPERTIES OUTPUT_NAME bbgpu)
+    # the xbyak submodule, as on Windows (no system package needed).
+    target_include_directories(bbgpu PRIVATE third_party/xbyak)
+    target_link_libraries(bbgpu PUBLIC PkgConfig::X11)
 endif()
 
 # bbport (Windows): bbgpu is a static library there, so the loader and the HLE runtime are
@@ -253,115 +289,33 @@ if (WIN32)
     add_library(atrac9 STATIC ${BB_ATRAC9})
     target_compile_options(atrac9 PRIVATE -w)
     set_target_properties(atrac9 PROPERTIES C_STANDARD 99 INTERPROCEDURAL_OPTIMIZATION OFF)
-    add_executable(uncharted-runtime ../src/probe.c ${BB_RUNTIME} ../src/compat_win.c ../src/vulkan_smoke.c
+    add_executable(bb-probe ../src/probe.c ../src/red_zone.c ../src/cpu_patch.c ${BB_RUNTIME} ../src/compat_win.c ../src/vulkan_smoke.c
         ../packaging/windows/bb-probe.rc)
-    set_target_properties(uncharted-runtime PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
-    target_compile_options(uncharted-runtime PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Werror>)
-    target_include_directories(uncharted-runtime PRIVATE .. ../src)
-    target_link_libraries(uncharted-runtime PRIVATE unchartedgpu atrac9 onecore bcrypt ws2_32 user32 -pthread)
-    add_executable(ajm-mp3-test EXCLUDE_FROM_ALL ../tests/test_ajm_mp3.c)
-    target_include_directories(ajm-mp3-test PRIVATE .. ../src)
-    target_compile_options(ajm-mp3-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
-    target_link_libraries(ajm-mp3-test PRIVATE atrac9 PkgConfig::FFMPEG -pthread)
-    # Runtime contract test used on Windows too (including persisted save-slot selection).
-    add_executable(runtime-contract-test EXCLUDE_FROM_ALL ../tests/test_runtime.c ${BB_RUNTIME}
-        ../src/compat_win.c)
-    set_target_properties(runtime-contract-test PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
-    target_compile_options(runtime-contract-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
-    target_include_directories(runtime-contract-test PRIVATE .. ../src)
-    target_link_libraries(runtime-contract-test PRIVATE unchartedgpu atrac9 onecore bcrypt ws2_32 user32 -pthread)
+    set_target_properties(bb-probe PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF
+        OUTPUT_NAME uncharted-runtime)
+    target_compile_options(bb-probe PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Werror>)
+    target_include_directories(bb-probe PRIVATE .. ../src)
+    target_link_libraries(bb-probe PRIVATE bbgpu atrac9 Zydis::Zydis onecore bcrypt ws2_32 -pthread)
     # The PS4 range (64 GiB - 1 TiB) must stay free: no high-entropy ASLR for heaps and stacks.
     # The guest main thread runs on the process stack: 16 MiB, committed (no stack probes).
-    target_link_options(uncharted-runtime PRIVATE -Wl,--disable-high-entropy-va "SHELL:-Xlinker --stack -Xlinker 16777216,16777216")
-    add_executable(uncharted-gpu-capabilities ../tools/gpu_capabilities.c ../packaging/windows/bb-gpu-capabilities.rc)
-    target_link_libraries(uncharted-gpu-capabilities PRIVATE Vulkan::Vulkan)
+    target_link_options(bb-probe PRIVATE -Wl,--disable-high-entropy-va "SHELL:-Xlinker --stack -Xlinker 16777216,16777216")
+    add_executable(bb-gpu-capabilities ../tools/gpu_capabilities.c ../packaging/windows/bb-gpu-capabilities.rc)
+    set_target_properties(bb-gpu-capabilities PROPERTIES OUTPUT_NAME uncharted-gpu-capabilities)
+    target_link_libraries(bb-gpu-capabilities PRIVATE Vulkan::Vulkan)
     # "Play Uncharted.exe": the game with the launcher's saved settings, no launcher window.
-    add_executable(uncharted-play WIN32 ../packaging/windows/play.c ../packaging/windows/play.rc)
-    target_compile_options(uncharted-play PRIVATE -municode)
-    target_link_options(uncharted-play PRIVATE -municode)
+    add_executable(bb-play WIN32 ../packaging/windows/play.c ../packaging/windows/play.rc)
+    set_target_properties(bb-play PROPERTIES OUTPUT_NAME uncharted-play)
+    target_compile_options(bb-play PRIVATE -municode)
+    target_link_options(bb-play PRIVATE -municode)
 endif()
 
 # Explicit test targets; neither launches the game nor needs a Vulkan device.
-add_executable(memory-backing-read-test EXCLUDE_FROM_ALL ../tests/test_memory_backing_read.c)
-target_include_directories(memory-backing-read-test PRIVATE .. ../src)
-target_compile_options(memory-backing-read-test PRIVATE -UNDEBUG -ffunction-sections -fdata-sections)
-target_link_options(memory-backing-read-test PRIVATE -Wl,--gc-sections)
-target_link_libraries(memory-backing-read-test PRIVATE -pthread)
-if(WIN32)
-    target_link_libraries(memory-backing-read-test PRIVATE onecore)
-endif()
-add_executable(material-copy-test EXCLUDE_FROM_ALL ../tests/test_material_copy.cpp)
-add_executable(handoff-refresh-test EXCLUDE_FROM_ALL ../tests/test_handoff_refresh.cpp)
-target_include_directories(handoff-refresh-test PRIVATE shadps4)
-target_compile_options(handoff-refresh-test PRIVATE -UNDEBUG -Wall -Wextra -Werror -Wno-sign-compare)
-target_include_directories(material-copy-test PRIVATE shadps4)
-target_compile_options(material-copy-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
-add_executable(transition-cleanup-test EXCLUDE_FROM_ALL ../tests/test_transition_cleanup.cpp)
-target_include_directories(transition-cleanup-test PRIVATE shadps4)
-target_compile_options(transition-cleanup-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
-add_executable(texture-coherency-test EXCLUDE_FROM_ALL ../tests/test_texture_coherency.cpp)
-target_include_directories(texture-coherency-test PRIVATE shim shadps4)
-target_compile_options(texture-coherency-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
-target_link_libraries(texture-coherency-test PRIVATE PkgConfig::XXHASH fmt::fmt)
-add_executable(movie-session-test EXCLUDE_FROM_ALL ../tests/test_movie_session.cpp)
-target_include_directories(movie-session-test PRIVATE shadps4)
-target_compile_options(movie-session-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
-add_executable(rsq-legacy-ir-test EXCLUDE_FROM_ALL ../tests/test_rsq_legacy_ir.cpp
-    ../tests/test_gpu_runtime_stubs.cpp)
-target_include_directories(rsq-legacy-ir-test PRIVATE shim shadps4 third_party/gcn/include)
-target_compile_options(rsq-legacy-ir-test PRIVATE -UNDEBUG)
-target_link_libraries(rsq-legacy-ir-test PRIVATE unchartedgpu)
-if(WIN32)
-    target_sources(rsq-legacy-ir-test PRIVATE ../src/compat_win.c)
-    target_link_libraries(rsq-legacy-ir-test PRIVATE bcrypt onecore)
-endif()
-add_executable(exec-lane-shader-test EXCLUDE_FROM_ALL ../tests/test_exec_lane_shader.cpp
-    ../tests/test_gpu_runtime_stubs.cpp)
-target_include_directories(exec-lane-shader-test PRIVATE shim shadps4 third_party/gcn/include)
-target_compile_options(exec-lane-shader-test PRIVATE -UNDEBUG)
-target_link_libraries(exec-lane-shader-test PRIVATE unchartedgpu)
-if(WIN32)
-    target_sources(exec-lane-shader-test PRIVATE ../src/compat_win.c)
-    target_link_libraries(exec-lane-shader-test PRIVATE bcrypt onecore)
-endif()
-add_executable(resource-validation-test EXCLUDE_FROM_ALL ../tests/test_resource_validation.cpp)
-target_include_directories(resource-validation-test PRIVATE shim shadps4)
-target_compile_options(resource-validation-test PRIVATE -UNDEBUG)
-target_compile_definitions(resource-validation-test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(resource-validation-test PRIVATE fmt::fmt)
-if(WIN32)
-    add_executable(srt-crash-test EXCLUDE_FROM_ALL ../tests/test_srt_crash.cpp
-        shadps4/common/signal_context.cpp)
-    target_include_directories(srt-crash-test PRIVATE shim shadps4 third_party/xbyak)
-    target_compile_options(srt-crash-test PRIVATE -UNDEBUG)
-    target_link_libraries(srt-crash-test PRIVATE fmt::fmt)
-endif()
-
-add_executable(pipeline-ownership-test EXCLUDE_FROM_ALL ../tests/test_pipeline_ownership.cpp
-    ../tests/test_gpu_runtime_stubs.cpp)
-target_include_directories(pipeline-ownership-test PRIVATE shim shadps4 third_party/gcn/include)
-target_compile_options(pipeline-ownership-test PRIVATE -UNDEBUG)
-target_link_libraries(pipeline-ownership-test PRIVATE unchartedgpu)
-if(WIN32)
-    target_sources(pipeline-ownership-test PRIVATE ../src/compat_win.c)
-    target_link_libraries(pipeline-ownership-test PRIVATE bcrypt onecore)
-endif()
-
 add_executable(motion-history-test EXCLUDE_FROM_ALL ../tests/test_motion_history.cpp)
 target_compile_options(motion-history-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(motion-history-test PRIVATE ..)
 add_executable(motion-shader-test EXCLUDE_FROM_ALL ../tests/test_motion_shaders.cpp ../tests/test_gpu_runtime_stubs.cpp)
-add_executable(material-srt-shader-test EXCLUDE_FROM_ALL ../tests/test_material_srt_shader.cpp
-    ../tests/test_gpu_runtime_stubs.cpp)
-target_include_directories(material-srt-shader-test PRIVATE shim shadps4 third_party/gcn/include)
-target_compile_options(material-srt-shader-test PRIVATE -UNDEBUG)
-target_link_libraries(material-srt-shader-test PRIVATE unchartedgpu)
-if(WIN32)
-    target_sources(material-srt-shader-test PRIVATE ../src/compat_win.c)
-    target_link_libraries(material-srt-shader-test PRIVATE bcrypt onecore)
-endif()
 target_include_directories(motion-shader-test PRIVATE shim shadps4 third_party/gcn/include)
-target_link_libraries(motion-shader-test PRIVATE unchartedgpu)
+target_link_libraries(motion-shader-test PRIVATE bbgpu)
 add_executable(ui-composition-test EXCLUDE_FROM_ALL ../tests/test_ui_composition.cpp)
 target_compile_options(ui-composition-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(ui-composition-test PRIVATE ..)
@@ -373,19 +327,19 @@ target_include_directories(scene-resolution-test PRIVATE shim shadps4 third_part
 target_compile_options(scene-resolution-test PRIVATE -UNDEBUG -fPIC)
 set_source_files_properties(../tests/test_scene_resolution.cpp PROPERTIES
     COMPILE_OPTIONS "-fvisibility=hidden;-fvisibility-inlines-hidden")
-target_link_libraries(scene-resolution-test PRIVATE unchartedgpu)
+target_link_libraries(scene-resolution-test PRIVATE bbgpu)
 add_executable(taa-shader-test EXCLUDE_FROM_ALL ../tests/test_taa_shader.cpp ../tests/test_gpu_runtime_stubs.cpp)
 target_include_directories(taa-shader-test PRIVATE shim shadps4 ${SHADER_INCLUDE} third_party/gcn/include)
 target_compile_options(taa-shader-test PRIVATE -UNDEBUG -fPIC)
 set_source_files_properties(../tests/test_taa_shader.cpp PROPERTIES
     COMPILE_OPTIONS "-fvisibility=hidden;-fvisibility-inlines-hidden")
-target_link_libraries(taa-shader-test PRIVATE unchartedgpu)
+target_link_libraries(taa-shader-test PRIVATE bbgpu)
 add_dependencies(taa-shader-test host_shaders)
 
 add_executable(camera-motion-test EXCLUDE_FROM_ALL ../tests/test_camera_motion.cpp ../tests/test_gpu_runtime_stubs.cpp)
 target_include_directories(camera-motion-test PRIVATE shim shadps4 ${SHADER_INCLUDE} third_party/gcn/include)
 target_compile_options(camera-motion-test PRIVATE -UNDEBUG -fPIC)
-target_link_libraries(camera-motion-test PRIVATE unchartedgpu)
+target_link_libraries(camera-motion-test PRIVATE bbgpu)
 add_dependencies(camera-motion-test host_shaders)
 
 # bbport: FSR 4 benchmark outside the game (tools/fsr4_bench.cpp): ninja -C out/gpu fsr4-bench.

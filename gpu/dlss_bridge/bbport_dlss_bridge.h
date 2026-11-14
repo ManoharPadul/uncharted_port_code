@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 IFreemz (shadps4_dlss bridge), bbport contributors
 // SPDX-License-Identifier: MIT
 //
-// C interface between bbport and bbport_dlss.dll. The port contains no NVIDIA code: it loads the
+// C interface between bbport and uncharted_dlss.dll. The port contains no NVIDIA code: it loads the
 // bridge at run time when it is present (next to bb-probe.exe, with nvngx_dlss.dll) and keeps
 // its other upscalers when it is absent. Adapted from IFreemz/shadPS4-Bloodborne-DLSS-FSR.
 
@@ -14,8 +14,8 @@
 extern "C" {
 #endif
 
-// 2: DLSS Frame Generation (the FrameGen* members; an ABI 1 bridge has DLSS only).
-#define BBPORT_DLSS_BRIDGE_ABI 2
+// 2: DLSS Frame Generation. 3: optional Neural Rendering, feature ID 18.
+#define BBPORT_DLSS_BRIDGE_ABI 3
 
 typedef void (*BbDlssLogFn)(int warning, const char* message);
 
@@ -77,6 +77,26 @@ typedef struct BbDlssgEvaluate {
     uint32_t multi_frame_index; // 1 .. multi_frame_count, in order
 } BbDlssgEvaluate;
 
+// DLSS Neural Rendering is an independent NGX feature. It runs as a same-resolution pass before
+// the selected temporal upscaler, and does not replace DLSS Super Resolution or Frame Generation.
+typedef struct BbDlssNrFeature {
+    uint32_t width;
+    uint32_t height;
+} BbDlssNrFeature;
+
+typedef struct BbDlssNrEvaluate {
+    BbDlssImage color;  // sampled scene color
+    BbDlssImage depth;  // sampled hardware depth
+    BbDlssImage motion; // sampled current-to-previous vectors, render-resolution pixels
+    BbDlssImage output; // storage, general layout
+    uint32_t width;
+    uint32_t height;
+    int32_t depth_inverted;
+    int32_t reset;
+    float motion_scale_x;
+    float motion_scale_y;
+} BbDlssNrEvaluate;
+
 typedef struct BbDlssApi {
     uint32_t abi;
     // UTF-16 paths: the directory with nvngx_dlss.dll, and a writable data directory.
@@ -103,6 +123,19 @@ typedef struct BbDlssApi {
     int32_t (*FrameGenEvaluate)(VkCommandBuffer command, const BbDlssgEvaluate* evaluate);
     // The caller must have waited for the GPU work that used the feature.
     void (*FrameGenRelease)(void);
+    // ABI 3. All NR calls are skipped unless explicitly enabled before Vulkan instance creation.
+    int32_t (*SetNeuralEnabled)(int32_t enabled);
+    int32_t (*NeuralInstanceExtensions)(uint32_t* count,
+                                        const VkExtensionProperties** extensions);
+    int32_t (*NeuralDeviceExtensions)(VkInstance instance, VkPhysicalDevice physical,
+                                      uint32_t* count, const VkExtensionProperties** extensions);
+    int32_t (*SuperSamplingAvailable)(void);
+    int32_t (*NeuralAvailable)(void);
+    const char* (*NeuralProblem)(void);
+    int32_t (*NeuralCreate)(VkCommandBuffer command, const BbDlssNrFeature* feature);
+    int32_t (*NeuralEvaluate)(VkCommandBuffer command, const BbDlssNrEvaluate* evaluate);
+    // The caller must have waited for GPU work that used this feature.
+    void (*NeuralRelease)(void);
 } BbDlssApi;
 
 typedef const BbDlssApi* (*BbDlssGetApiFn)(void);

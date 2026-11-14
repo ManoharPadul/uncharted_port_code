@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstdlib>
 #include <span>
 #include <unordered_map>
 
@@ -116,6 +117,10 @@ public:
     /// Returns true if depth bounds testing is supported
     bool IsDepthBoundsSupported() const {
         return features.depthBounds;
+    }
+
+    u32 GetMaxImageArrayLayers() const {
+        return properties.limits.maxImageArrayLayers;
     }
 
     /// Returns true if 16-bit floats are supported in shaders
@@ -260,6 +265,24 @@ public:
     /// Returns true if the subgroup size can be set to match guest subgroup size
     bool IsSubgroupSize64Supported() const {
         return vk13_features.subgroupSizeControl && vk13_props.maxSubgroupSize >= 64;
+    }
+
+    /// bbport (from BilalReloaded's port 0.8.1, #328): the subgroup size compute shaders are given where the driver
+    /// may pick another one per shader (Intel: 8, 16 or 32), 0 where it cannot (NVIDIA: always 32) or 64 is used.
+    /// The recompiler splits the guest's 64-lane waves by the device's subgroup size, so a shader the driver built
+    /// narrower ran its wave work (ballots, lane reads, LDS hand-offs) on the wrong lanes. BB_SUBGROUP_FIXED=0: off.
+    u32 FixedComputeSubgroupSize() const {
+        static const bool enabled = [] {
+            const char* env = std::getenv("BB_SUBGROUP_FIXED");
+            return !(env && env[0] == '0');
+        }();
+        const u32 size = vk11_props.subgroupSize;
+        if (!enabled || IsSubgroupSize64Supported() || !vk13_features.subgroupSizeControl ||
+            !(vk13_props.requiredSubgroupSizeStages & vk::ShaderStageFlagBits::eCompute) ||
+            vk13_props.minSubgroupSize >= size || size > vk13_props.maxSubgroupSize) {
+            return 0;
+        }
+        return size;
     }
 
     /// Returns true when VK_KHR_workgroup_memory_explicit_layout is supported.
@@ -494,6 +517,16 @@ public:
     /// bbport: the driver's current budget of the heaps GetDeviceMemoryUsage counts
     /// (VK_EXT_memory_budget: what this process can use now, other processes included).
     [[nodiscard]] u64 GetDeviceMemoryBudgetNow() const;
+
+    /// bbport: the driver's usage and current budget of the counted heaps in one query.
+    void QueryMemory(u64& usage, u64& budget) const;
+
+    /// bbport: false when an allocation of `bytes` of device-local memory would go over the
+    /// simulated card (BB_TEST_VRAM_MB, hard limit); always true otherwise.
+    [[nodiscard]] bool VramAllows(u64 bytes) const;
+
+    /// bbport: one line with the memory split (BB_VRAM_LOG).
+    void ReportMemory(const char* why = "") const;
 
     /// Returns the total memory budget available to the device.
     [[nodiscard]] u64 GetTotalMemoryBudget() const {

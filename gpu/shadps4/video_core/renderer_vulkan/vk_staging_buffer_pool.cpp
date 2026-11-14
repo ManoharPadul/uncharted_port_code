@@ -14,7 +14,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
-#include "video_core/renderer_vulkan/transition_cleanup_policy.h"
+#include "video_core/renderer_vulkan/vk_vram.h"
 
 namespace Vulkan {
 
@@ -162,54 +162,52 @@ void StagingBufferPool::FreeDeferred(const StagingBufferRef& ref) {
 
 void StagingBufferPool::TickFrame() {
     ++frame;
-    for (Ring& ring : rings) {
-        TrimRing(ring);
+    // bbport: the device-local rings (detiling scratch) hold video memory: on a small card idle
+    // blocks go after ~4 s instead of staying (up to 512 MiB) for 30 s.
+    const bool tight = instance.GetTotalMemoryBudget() < 5_GB && !Vram::Legacy();
+    for (size_t i = 0; i < rings.size(); ++i) {
+        TrimRing(rings[i], tight && i == u32(MemoryType::DeviceLocal));
     }
-    for (auto& cache : large_caches) {
-        TrimLarge(cache);
+    for (size_t i = 0; i < large_caches.size(); ++i) {
+        TrimLarge(large_caches[i], tight && i == u32(MemoryType::DeviceLocal));
     }
     PublishStats();
 }
 
 StagingBufferPool::TrimResult StagingBufferPool::TrimForTransition() {
-    TrimResult result;
-    for (size_t type = 0; type < NUM_TYPES; ++type) {
-        auto& ring = rings[type];
-        // Preserve prewarmed uploads to limit allocation stutter when gameplay resumes.
-        const u64 warm = type == u32(MemoryType::HostUncached) ? PREWARM_BLOCKS : 1;
-        const u64 retained = std::min(keep_blocks, warm);
-        for (size_t i = ring.blocks.size(); i-- > 0;) {
-            const auto& block = ring.blocks[i];
-            if (ring.blocks.size() <= retained ||
-                !TransitionCleanup::CanRelease(false, scheduler.IsFree(block.buffer->LastTick()),
-                                                block.last_used_frame, frame)) {
-                continue;
+    const auto measure = [this] {
+        TrimResult result;
+        for (const auto& ring : rings) {
+            for (const auto& block : ring.blocks) {
+                result.bytes += block.buffer->SizeBytes();
+                ++result.buffers;
             }
-            result.bytes += block.buffer->SizeBytes();
-            ++result.buffers;
-            ring.blocks.erase(ring.blocks.begin() + i);
         }
-        // Allocation search can restart anywhere; no surviving buffer's identity changes.
-        ring.current = 0;
-        std::erase_if(large_caches[type], [this, &result](const LargeBuffer& entry) {
-            if (!TransitionCleanup::CanRelease(entry.held, scheduler.IsFree(entry.tick),
-                                                entry.last_used_frame, frame)) {
-                return false;
+        for (const auto& cache : large_caches) {
+            for (const auto& entry : cache) {
+                result.bytes += entry.buffer->SizeBytes();
+                ++result.buffers;
             }
-            result.bytes += entry.buffer->SizeBytes();
-            ++result.buffers;
-            return true;
-        });
+        }
+        return result;
+    };
+    const TrimResult before = measure();
+    for (auto& ring : rings) {
+        TrimRing(ring, true);
     }
-    PublishStats();
-    return result;
+    for (auto& cache : large_caches) {
+        TrimLarge(cache, true);
+    }
+    const TrimResult after = measure();
+    return {before.bytes - after.bytes, before.buffers - after.buffers};
 }
 
-void StagingBufferPool::TrimRing(Ring& ring) {
+void StagingBufferPool::TrimRing(Ring& ring, bool eager) {
     auto& blocks = ring.blocks;
     for (size_t i = blocks.size(); i-- > 0;) {
         const Block& block = blocks[i];
-        if (blocks.size() <= keep_blocks || frame - block.last_used_frame < RING_IDLE_FRAMES ||
+        if (blocks.size() <= (eager ? 1 : keep_blocks) ||
+            frame - block.last_used_frame < (eager ? 240 : RING_IDLE_FRAMES) ||
             !scheduler.IsFree(block.buffer->LastTick())) {
             continue;
         }
@@ -225,9 +223,9 @@ void StagingBufferPool::TrimRing(Ring& ring) {
     }
 }
 
-void StagingBufferPool::TrimLarge(std::vector<LargeBuffer>& cache) {
-    std::erase_if(cache, [this](const LargeBuffer& entry) {
-        return !entry.held && frame - entry.last_used_frame >= LARGE_IDLE_FRAMES &&
+void StagingBufferPool::TrimLarge(std::vector<LargeBuffer>& cache, bool eager) {
+    std::erase_if(cache, [this, eager](const LargeBuffer& entry) {
+        return !entry.held && frame - entry.last_used_frame >= (eager ? 240 : LARGE_IDLE_FRAMES) &&
                scheduler.IsFree(entry.tick);
     });
 }

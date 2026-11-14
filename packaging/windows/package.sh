@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds dist/uncharted-windows/ (and dist/uncharted-windows.zip): Uncharted.exe (the launcher,
-# frozen with PyInstaller so players need no Python), Play Uncharted.exe and Uncharted runtime files with the
+# Builds dist/<package-name>/ (and dist/<package-name>.zip): Uncharted.exe (the launcher,
+# frozen with PyInstaller so players need no Python), Play Uncharted.exe and the native runtime with the
 # MSYS2 CLANG64 DLLs it needs, the preparation scripts and run.py. Run from an MSYS2 CLANG64
 # shell after `bash build.sh`. Freezing uses a Windows Python 3.10+ (python.org; WINPYTHON
 # overrides) and a private venv in out/pyenv with PyInstaller and Pillow.
@@ -8,6 +8,11 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")/../.."
 source ./msys2-env.sh
 [[ -f out/uncharted-runtime.exe && -f out/uncharted-gpu-capabilities.exe && -f out/uncharted-play.exe ]] || { echo 'Build first: bash build.sh' >&2; exit 1; }
+package_name=${BB_PACKAGE_NAME:-uncharted-windows}
+if [[ ! $package_name =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo 'BB_PACKAGE_NAME may contain only letters, digits, dot, underscore and hyphen.' >&2
+    exit 1
+fi
 
 # A Windows Python (not MSYS2's) for PyInstaller.
 python=${WINPYTHON:-}
@@ -22,11 +27,12 @@ export USERPROFILE=${USERPROFILE:-$(cygpath -w "/c/Users/$(id -un)")}
 if [[ ! -x out/pyenv/Scripts/python.exe ]]; then
     "$python" -m venv out/pyenv
 fi
-out/pyenv/Scripts/python.exe -m pip install -q --disable-pip-version-check pyinstaller pillow
+out/pyenv/Scripts/python.exe -m pip install -q --disable-pip-version-check pyinstaller pillow tkinterdnd2
 # The scripts run inside Uncharted.exe (--script): the standard modules they import come along.
 hidden=()
 for module in argparse base64 collections hashlib json re shutil struct tempfile zlib ctypes.wintypes \
-              uncharted_art uncharted_fonts uncharted_widgets uncharted_steam PIL.ImageTk; do
+              cheats trophies uncharted_art uncharted_fonts uncharted_i18n uncharted_i18n_extra \
+              uncharted_widgets uncharted_steam tkinterdnd2 PIL.ImageTk; do
     hidden+=(--hidden-import "$module")
 done
 out/pyenv/Scripts/python.exe -m PyInstaller --noconfirm --clean --log-level WARN --windowed \
@@ -38,14 +44,16 @@ out/pyenv/Scripts/python.exe -m PyInstaller --noconfirm --clean --log-level WARN
     "${hidden[@]}" \
     "$(cygpath -w "$PWD/launcher/uncharted_launcher.py")"
 
-# The package is assembled in a fresh staging folder and zipped from there; dist/uncharted-windows
-# (a playable copy that may hold saves and settings) is only refreshed afterwards.
-dest=out/stage/uncharted-windows
-rm -rf -- out/stage
+# The package is assembled in its own staging folder and zipped from there; do not clear unrelated
+# staging builds. dist/uncharted-windows (a playable copy that may hold saves and settings) is only
+# refreshed afterwards.
+dest="out/stage/$package_name"
+rm -rf -- "$dest"
 mkdir -p "$dest/bin" "$dest/launcher" "$dest/scripts"
 cp -r out/pyi-dist/Uncharted/. "$dest/"
 llvm-strip -o "$dest/Play Uncharted.exe" out/uncharted-play.exe
-cp launcher/uncharted.ico launcher/uncharted.png "$dest/launcher/"
+cp launcher/uncharted.ico "$dest/launcher/"
+if [[ -f launcher/uncharted.png ]]; then cp launcher/uncharted.png "$dest/launcher/"; fi
 # The executables without debug information (out/ keeps the symbols for crash reports).
 for exe in uncharted-runtime.exe uncharted-gpu-capabilities.exe; do
     llvm-strip --strip-debug -o "$dest/bin/$exe" "out/$exe"
@@ -56,19 +64,23 @@ ldd "$dest/bin/uncharted-runtime.exe" "$dest/bin/uncharted-gpu-capabilities.exe"
         cp -u "$dll" "$dest/bin/"
     done
 # Only what run.py runs to prepare a game (Bloodborne's patch and mod tools stay out).
-cp scripts/prepare.py scripts/link_modules.py scripts/link_libc.py scripts/content_profile.py "$dest/scripts/"
+cp scripts/prepare.py scripts/link_modules.py scripts/link_libc.py scripts/content_profile.py \
+    scripts/cheats.py scripts/trophies.py "$dest/scripts/"
 cp run.py LICENSE "$dest/"
 cp packaging/windows/README-Uncharted.txt "$dest/README.txt"
-cp packaging/windows/Test-Cinematic-Skip.cmd "$dest/"
-cp packaging/windows/Diagnose-Black-Guns.cmd "$dest/"
-cp packaging/windows/Frame-Stats-Diagnostics.cmd "$dest/"
-cp packaging/windows/Test-Material-Copy-FPS.cmd "$dest/"
 mkdir -p "$dest/licenses"
 cp packaging/windows/licenses/*.txt "$dest/licenses/" 2>/dev/null || true
+for license in out/pyenv/Lib/site-packages/tkinterdnd2-*.dist-info/licenses/LICENSE; do
+    [[ -f $license ]] && cp "$license" "$dest/licenses/tkinterdnd2-LICENSE.txt"
+done
 # FSR 4 (the v07 INT8 model) when its assets are in fsr4_shaders/ (tools/fetch_fsr4_assets.sh).
-if [[ -d fsr4_shaders ]]; then cp -r fsr4_shaders "$dest/"; fi
+fsr4_source=fsr4_shaders
+if [[ ! -d $fsr4_source && -d dist/uncharted-windows/fsr4_shaders ]]; then
+    fsr4_source=dist/uncharted-windows/fsr4_shaders
+fi
+if [[ -d $fsr4_source ]]; then cp -r "$fsr4_source" "$dest/fsr4_shaders"; fi
 # DLSS and DLSS Frame Generation (NVIDIA RTX): the MSVC-built bridge and NVIDIA's runtimes, next
-# to the Uncharted runtime (packaging/windows/build_dlss.sh). Without them those options stay unavailable.
+# to the native runtime (packaging/windows/build_dlss.sh). Without them those options stay unavailable.
 if [[ -f out/uncharted_dlss.dll && -f out/nvngx_dlss.dll ]]; then
     cp out/uncharted_dlss.dll out/nvngx_dlss.dll "$dest/bin/"
     if [[ -f out/nvngx_dlssg.dll ]]; then cp out/nvngx_dlssg.dll "$dest/bin/"; fi
@@ -77,6 +89,39 @@ if [[ -f out/uncharted_dlss.dll && -f out/nvngx_dlss.dll ]]; then
 else
     echo "DLSS bridge not built (packaging/windows/build_dlss.sh): no DLSS in this package" >&2
 fi
+# Intel XeSS (any GPU): Intel's libxess.dll next to the runtime (packaging/windows/fetch_xess.sh).
+# Without it the XeSS option stays hidden.
+if [[ -f out/libxess.dll && -f out/Intel-XeSS-LICENSE.txt ]]; then
+    cp out/libxess.dll "$dest/bin/"
+    cp out/Intel-XeSS-LICENSE.txt out/Intel-XeSS-third-party-programs.txt "$dest/licenses/"
+else
+    echo "XeSS not fetched (packaging/windows/fetch_xess.sh): no XeSS in this package" >&2
+fi
+# The README describes the optional upscalers actually present in this package.
+if [[ -f "$dest/bin/uncharted_dlss.dll" && -f "$dest/bin/nvngx_dlss.dll" ]]; then
+    if [[ -f "$dest/bin/nvngx_dlssg.dll" ]]; then
+        dlss_status='DLSS bridge, Super Resolution runtime and Frame Generation runtime are bundled. NVIDIA Preset K is requested; it favors image quality and can cost performance. The available multiplier depends on GPU and driver.'
+    else
+        dlss_status='DLSS bridge and Super Resolution runtime are bundled; NVIDIA Preset K is requested. Frame Generation is unavailable because nvngx_dlssg.dll is absent.'
+    fi
+else
+    dlss_status='Unavailable: uncharted_dlss.dll and nvngx_dlss.dll are not both bundled, so selecting DLSS falls back to FSR 3.1.'
+fi
+if [[ -f "$dest/bin/libxess.dll" ]]; then
+    xess_status='Intel XeSS runtime is bundled with Intel license notices.'
+else
+    xess_status='Unavailable: libxess.dll is not bundled, so selecting XeSS falls back to FSR 3.1.'
+fi
+out/pyenv/Scripts/python.exe - "$dest/README.txt" "$dlss_status" "$xess_status" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+text = path.read_text(encoding='utf-8')
+text = text.replace('@@DLSS_STATUS@@', sys.argv[2]).replace('@@XESS_STATUS@@', sys.argv[3])
+if '@@DLSS_STATUS@@' in text or '@@XESS_STATUS@@' in text:
+    raise SystemExit('Could not fill optional upscaler status in README.txt')
+path.write_text(text, encoding='utf-8')
+PY
 for license in gpu/third_party/wepoll/LICENSE:wepoll gpu/third_party/httplib/LICENSE:cpp-httplib; do
     if [[ -f ${license%%:*} ]]; then cp "${license%%:*}" "$dest/licenses/${license##*:}-LICENSE.txt"; fi
 done
@@ -85,25 +130,29 @@ for package in protobuf abseil-cpp openssl miniupnpc zlib; do
     if [[ -f $license ]]; then cp "$license" "$dest/licenses/$package-LICENSE.txt"; fi
 done
 find "$dest" -name __pycache__ -prune -exec rm -r {} +
+# Keep developer command files out of the distributable.
+find "$dest" -type f -iname '*.cmd' -delete
 mkdir -p dist
-rm -f dist/uncharted-windows.zip
-(cd out/stage && powershell -NoProfile -Command \
-    "Compress-Archive -Path uncharted-windows -DestinationPath ../../dist/uncharted-windows.zip")
+zip_path="dist/$package_name.zip"
+rm -f "$zip_path"
+# Not Compress-Archive, which writes backslashes that Linux tools keep in the file names (#246).
+(cd out/stage && ../pyenv/Scripts/python.exe -c "
+import pathlib, zipfile
+with zipfile.ZipFile('../../$zip_path', 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+    for p in sorted(pathlib.Path('$package_name').rglob('*')): z.write(p)")
 
 # Refresh dist/uncharted-windows, keeping what players create there (saves, settings), and only
 # while nothing runs from it: deleting a running launcher's files breaks it.
-play=dist/uncharted-windows
+play="dist/$package_name"
 running=$(powershell -NoProfile -Command \
     "@(Get-Process | Where-Object { \$_.Path -like '$(cygpath -w "$PWD/$play")\\*' }).Count" | tr -d '\r')
 if [[ ${running:-0} != 0 ]]; then
     echo "dist/uncharted-windows is in use ($running processes): not refreshed; the zip is ready." >&2
 else
     mkdir -p "$play"
-    if [[ -f "$play/bbport.ini" && ! -f "$play/uncharted.ini" ]]; then
-        mv "$play/bbport.ini" "$play/uncharted.ini"
-    fi
-    find "$play" -mindepth 1 -maxdepth 1 ! -name user ! -name out ! -name art ! -name uncharted.ini \
-        ! -name input.ini ! -name last_run.log -exec rm -rf {} +
+    find "$play" -mindepth 1 -maxdepth 1 ! -name user ! -name out ! -name art \
+        ! -name uncharted.ini ! -name bbport.ini ! -name input.ini ! -name last_run.log -exec rm -rf {} +
     cp -r "$dest/." "$play/"
 fi
-du -sh "$dest" dist/uncharted-windows.zip
+find "$play" -type f -iname '*.cmd' -delete
+du -sh "$dest" "$zip_path"

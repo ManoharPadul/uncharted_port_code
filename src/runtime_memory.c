@@ -18,6 +18,7 @@
 #include <errno.h>
 #ifdef _WIN32
 #include <windows.h>
+#include <psapi.h>
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -59,10 +60,12 @@ _Static_assert(sizeof(VirtualQueryInfo)==72,"PS4 virtual query info layout");
 _Static_assert(sizeof(BatchEntry)==32,"PS4 batch map entry layout");
 
 /* Region table lock. Lookups (GPU per-draw queries, VirtualQuery, GPU page
- * protection) share it; map/unmap/protect take it exclusively. Both nest: code
- * under the lock may write guest memory, and a GPU-tracked page then faults into
- * runtime_memory_gpu_protect on the same thread. Readers nest because glibc's
- * default rwlock prefers readers; a thread holding it exclusively skips relocking. */
+ * protection) share it; map/unmap/protect take it exclusively. A thread holding it
+ * exclusively skips relocking. bbport: results for the guest are written to guest memory
+ * after unlocking (code review 2026-11-01): a write to a GPU-tracked page faults, and the
+ * fault handler waits for page-manager locks the GPU thread may hold while it waits for this
+ * lock, or takes this lock again as a reader, which winpthreads' rwlock (a waiting writer
+ * blocks new readers) does not allow on the same thread either. */
 static pthread_rwlock_t lock=PTHREAD_RWLOCK_INITIALIZER;
 static __thread unsigned exclusive_depth;
 /* Odd while a writer holds the lock; readers' region caches are valid for one even value. */
@@ -115,7 +118,7 @@ static DWORD win_prot(int prot) {
 }
 static void win_fail(const char *what, uintptr_t address, uint64_t size) {
     fprintf(stderr,"STOP: %s failed at %p (+0x%" PRIx64 "), error %lu\n",what,(void *)address,size,GetLastError());
-    exit(21);
+    runtime_quit(21);
 }
 static size_t region_index(uintptr_t a) { /* first region with end > a */
     size_t lo=0, hi=region_count;
@@ -135,11 +138,52 @@ static void region_insert(size_t at, HostRegion r) {
 static void region_erase(size_t at, size_t n) {
     memmove(regions+at,regions+at+n,(region_count-at-n)*sizeof(*regions)); region_count-=n;
 }
+/* Something else lives in the range (a DLL an overlay or an antivirus injects, a heap): the reservation
+ * fails with error 487, and what it is differs from launch to launch ("only sometimes after pressing
+ * play countless times", issue #334). Say what sits there and start the game again, up to 8 times, as
+ * a child process of this one: its exit code is ours. BB_TEST_OCCUPY=1 puts a block in the range on
+ * the first try, to test this. */
+static void reserve_failed(void) {
+    const DWORD error=GetLastError();
+    int listed=0;
+    for (uintptr_t at=USER_MIN; at<USER_MAX && listed<8;) {
+        MEMORY_BASIC_INFORMATION m;
+        if (!VirtualQuery((void *)at,&m,sizeof(m))) break;
+        if (m.State!=MEM_FREE) {
+            char name[MAX_PATH]="";
+            K32GetMappedFileNameA(GetCurrentProcess(),m.BaseAddress,name,sizeof(name));
+            printf("Runtime: the PS4 address range is not free: %p +0x%zx (%s)\n",m.BaseAddress,(size_t)m.RegionSize,name[0] ? name : "no file");
+            ++listed;
+        }
+        at=(uintptr_t)m.BaseAddress+m.RegionSize;
+    }
+    const char *text=getenv("BB_RESERVE_TRY");
+    const int tries=text ? atoi(text) : 0;
+    if (tries<8) {
+        char number[16];
+        snprintf(number,sizeof(number),"%d",tries+1);
+        SetEnvironmentVariableA("BB_RESERVE_TRY",number);
+        STARTUPINFOA startup={.cb=sizeof(startup)};
+        PROCESS_INFORMATION process;
+        char *line=_strdup(GetCommandLineA());
+        printf("Runtime: starting again (try %d of 8)\n",tries+1);
+        fflush(NULL);
+        if (line && CreateProcessA(NULL,line,NULL,NULL,TRUE,0,NULL,NULL,&startup,&process)) {
+            DWORD code=21;
+            WaitForSingleObject(process.hProcess,INFINITE);
+            GetExitCodeProcess(process.hProcess,&code);
+            exit((int)code);
+        }
+    }
+    SetLastError(error);
+    win_fail("reserving the PS4 address range (link with --disable-high-entropy-va)",USER_MIN,USER_MAX-USER_MIN);
+}
 /* The guest range is reserved before anything else can be placed there (runtime_start). */
 void runtime_memory_reserve(void) {
     if (region_count) return;
+    if (getenv("BB_TEST_OCCUPY") && !getenv("BB_RESERVE_TRY")) VirtualAlloc((void *)0x1400000000ull,0x10000,MEM_RESERVE,PAGE_NOACCESS);
     if (!VirtualAlloc2(NULL,(void *)USER_MIN,USER_MAX-USER_MIN,MEM_RESERVE|MEM_RESERVE_PLACEHOLDER,PAGE_NOACCESS,NULL,0))
-        win_fail("reserving the PS4 address range (link with --disable-high-entropy-va)",USER_MIN,USER_MAX-USER_MIN);
+        reserve_failed();
     region_insert(0,(HostRegion){USER_MIN,USER_MAX,0,0});
 }
 static void view_map(const HostRegion *r, DWORD protect) {
@@ -231,12 +275,38 @@ static int host_protect(uintptr_t address, uint64_t size, int prot) {
 }
 /* Released pages read as zero when reused, like the memfd's punched holes. */
 static void host_discard(uint64_t phys, uint64_t size) { memset(backing_base+phys,0,size); }
+/* bbport (from BilalReloaded's Uncharted port, GPL v2): the section is only reserved; pages are
+ * committed when the game allocates them (direct allocations, flexible maps), so Windows charges
+ * the commit limit for the ~4.8 GB a game uses, not the whole 6+ GB pool at start. A full commit
+ * made PCs with 16 GB and a small page file fail at start (error 1450) whenever other programs
+ * were open. When the commit limit is reached, Windows grows a system-managed page file a moment
+ * later: retry for up to 10 s. Committed pages stay committed (a section's cannot be decommitted). */
+static int host_commit(uint64_t phys, uint64_t size) {
+    for (int attempt=0;;++attempt) {
+        if (VirtualAlloc(backing_base+phys,size,MEM_COMMIT,PAGE_READWRITE)) {
+            if (attempt) printf("Runtime: committed %" PRIu64 " MiB of guest memory after %d retries (page file grew)\n",size>>20,attempt);
+            return 0;
+        }
+        DWORD error=GetLastError();
+        if (attempt==40 || (error!=ERROR_COMMITMENT_LIMIT && error!=ERROR_NOT_ENOUGH_MEMORY && error!=ERROR_NO_SYSTEM_RESOURCES && error!=ERROR_COMMITMENT_MINIMUM)) {
+            fprintf(stderr,"Runtime: cannot commit %" PRIu64 " MiB of guest memory (error %lu); is the page file large enough?\n",size>>20,error);
+            return -1;
+        }
+        if (!attempt) printf("Runtime: commit limit reached (%" PRIu64 " MiB of guest memory, error %lu): waiting for the page file to grow\n",size>>20,error);
+        /* Not while holding the region table: every GPU upload and tracked-page fault waits on
+         * it. The caller's range is claimed already (block or flexible bits). */
+        int held=exclusive_depth==1;
+        if (held) write_unlock();
+        Sleep(250);
+        if (held) write_lock();
+    }
+}
 /* Direct memory occupies [0,POOL_SIZE) of the section, flexible memory [POOL_SIZE,+FLEX_SPAN). */
 static int pool(void) {
     if (backing_base) return 0;
     runtime_memory_reserve();
     uint64_t bytes=POOL_SIZE+FLEX_SPAN;
-    section=CreateFileMapping2(INVALID_HANDLE_VALUE,NULL,FILE_MAP_ALL_ACCESS,PAGE_EXECUTE_READWRITE,SEC_COMMIT,bytes,NULL,NULL,0);
+    section=CreateFileMapping2(INVALID_HANDLE_VALUE,NULL,FILE_MAP_ALL_ACCESS,PAGE_EXECUTE_READWRITE,SEC_RESERVE,bytes,NULL,NULL,0);
     if (!section) { fprintf(stderr,"Runtime: cannot create %" PRIu64 " MiB of guest memory (error %lu); is the page file large enough?\n",bytes>>20,GetLastError()); return -1; }
     backing_base=MapViewOfFile3(section,GetCurrentProcess(),NULL,0,bytes,0,PAGE_READWRITE,NULL,0);
     return backing_base ? 0 : -1;
@@ -253,6 +323,7 @@ static int pool(void) {
     return 0;
 }
 void runtime_memory_reserve(void) {}
+static int host_commit(uint64_t phys, uint64_t size) { (void)phys; (void)size; return 0; }
 static int host_map(uintptr_t address, uint64_t size, int prot, int reserved, uint64_t phys) {
     void *mapped = !reserved
         ? mmap((void *)address,size,prot,MAP_SHARED|MAP_FIXED,pool_fd,(off_t)phys)
@@ -272,7 +343,7 @@ static void queue_hook(int kind, uintptr_t address, uint64_t size) {
     if (pending_count==pending_capacity) {
         size_t capacity=pending_capacity ? pending_capacity*2 : 256;
         PendingHook *grown=realloc(pending,capacity*sizeof(*pending));
-        if (!grown) { fputs("STOP: out of memory for GPU memory notifications\n",stderr); exit(21); }
+        if (!grown) { fputs("STOP: out of memory for GPU memory notifications\n",stderr); runtime_quit(21); }
         pending=grown; pending_capacity=capacity;
     }
     pending[pending_count++]=(PendingHook){kind,address,size};
@@ -330,7 +401,9 @@ static int split_at(uintptr_t a) {
     if (i==vma_count || vmas[i].start>=a) return 0;
     Vma right=vmas[i];
     right.start=a;
-    if (right.kind==KIND_DIRECT) right.phys+=a-vmas[i].start;
+    /* Direct and flexible mappings both sit on the backing pool at a byte offset: the right half
+     * continues from where the left half stops (write_backing and drop_range read phys). */
+    if (right.kind==KIND_DIRECT || right.kind==KIND_FLEXIBLE) right.phys+=a-vmas[i].start;
     vmas[i].end=a;
     return vma_insert(i+1,right);
 }
@@ -415,7 +488,10 @@ static ABI int32_t direct_allocate(int64_t low, int64_t high, uint64_t size,
     if (!out || low < 0 || high < 0 || !size || size % PAGE || !valid_alignment(alignment) || type < 0 || type > 10)
         return INVALID;
     uint64_t end = (uint64_t)high < POOL_SIZE ? (uint64_t)high : POOL_SIZE;
-    if ((uint64_t)low >= end || size > end - (uint64_t)low) return NO_SPACE;
+    if ((uint64_t)low >= end || size > end - (uint64_t)low) {
+        printf("Runtime: direct allocation of %" PRIu64 " bytes in [%#" PRIx64 ", %#" PRIx64 ") refused: no space (pool %" PRIu64 " bytes)\n",size,(uint64_t)low,(uint64_t)high,(uint64_t)POOL_SIZE);
+        return NO_SPACE;
+    }
     write_lock();
     if (pool()) { write_unlock(); return NO_MEMORY; }
     uint64_t start = align_up((uint64_t)low, alignment);
@@ -432,7 +508,10 @@ static ABI int32_t direct_allocate(int64_t low, int64_t high, uint64_t size,
         }
         if (!overlap) break;
     }
-    blocks[slot] = (Block){start, size, type, 1}; *out = (int64_t)start;
+    /* Claimed before the commit: host_commit may drop the lock while the page file grows. */
+    blocks[slot] = (Block){start, size, type, 1};
+    if (host_commit(start, size)) { blocks[slot].used = 0; write_unlock(); return NO_MEMORY; }
+    *out = (int64_t)start;
     ++allocations; live_bytes += size;
     write_unlock();
     printf("Runtime: direct allocation offset=0x%" PRIx64 ", size=%" PRIu64 " bytes, type=%d\n", start, size, type);
@@ -455,9 +534,11 @@ static int memory_log(void) {
 }
 static ABI int32_t direct_map(void **out, uint64_t size, int prot, int flags, int64_t physical, uint64_t alignment) {
     void *requested=out ? *out : NULL;
+    void *where=requested;
     write_lock();
-    int32_t result=map_direct_locked(out,size,prot,flags,physical,alignment);
+    int32_t result=map_direct_locked(out ? &where : NULL,size,prot,flags,physical,alignment);
     write_unlock();
+    if (out && !result) *out=where;
     flush_hooks();
     if (memory_log())
         printf("Memory: map direct want=%p size=0x%" PRIx64 " prot=0x%x flags=0x%x phys=0x%" PRIx64 " align=0x%" PRIx64 " -> %p result=0x%x\n",
@@ -534,15 +615,18 @@ static int32_t map_flexible_locked(void **inout, uint64_t size, int prot, int fl
     if (flexible_bytes+size>FLEXIBLE_SIZE || pool()) return NO_MEMORY;
     uint64_t phys=flex_alloc(size);
     if (phys==UINT64_MAX) return NO_MEMORY;
+    if (host_commit(phys,size)) { flex_set((phys-POOL_SIZE)/PAGE,size/PAGE,0); return NO_MEMORY; }
     int32_t result=place(inout,size,prot,flags,PAGE,KIND_FLEXIBLE,0,phys);
     if (result) flex_free(phys,size); else ++flexible_maps;
     return result;
 }
 static ABI int32_t map_flexible(void **inout, uint64_t size, int prot, int flags) {
     if (memory_log()) printf("Memory: map flexible want=%p size=0x%" PRIx64 " prot=0x%x flags=0x%x\n",inout ? *inout : NULL,size,prot,flags);
+    void *where=inout ? *inout : NULL;
     write_lock();
-    int32_t result=map_flexible_locked(inout,size,prot,flags);
+    int32_t result=map_flexible_locked(inout ? &where : NULL,size,prot,flags);
     write_unlock();
+    if (inout && !result) *inout=where;
     flush_hooks();
     if (!result) printf("Runtime: mapped flexible memory %p, size=%" PRIu64 ", prot=0x%x\n", *inout, size, prot);
     else fprintf(stderr,"Runtime: flexible map of %" PRIu64 " bytes failed (0x%x), in use=%" PRIu64 "\n",
@@ -596,11 +680,13 @@ static ABI int32_t query_protection(void *address, void **start, void **end, uin
     size_t first=i, last=i;
     while (first && vmas[first-1].end==vmas[first].start && vmas[first-1].kind!=KIND_RESERVED && vmas[first-1].prot==vmas[i].prot) --first;
     while (last+1<vma_count && vmas[last+1].start==vmas[last].end && vmas[last+1].kind!=KIND_RESERVED && vmas[last+1].prot==vmas[i].prot) ++last;
-    if (start) *start=(void *)vmas[first].start;
-    if (end) *end=(void *)vmas[last].end;
-    if (prot) *prot=(uint32_t)vmas[i].prot;
+    const uintptr_t run_start=vmas[first].start, run_end=vmas[last].end;
+    const uint32_t run_prot=(uint32_t)vmas[i].prot;
     __atomic_add_fetch(&queries,1,__ATOMIC_RELAXED);
     read_unlock();
+    if (start) *start=(void *)run_start;
+    if (end) *end=(void *)run_end;
+    if (prot) *prot=run_prot;
     return 0;
 }
 static ABI int32_t virtual_query(const void *address, int flags, VirtualQueryInfo *info, uint64_t info_size) {
@@ -609,33 +695,42 @@ static ABI int32_t virtual_query(const void *address, int flags, VirtualQueryInf
     size_t i=vma_index((uintptr_t)address);
     if (i==vma_count || (vmas[i].start>(uintptr_t)address && !(flags & 1))) { read_unlock(); return ACCESS; }
     Vma v=vmas[i];
-    memset(info,0,sizeof(*info));
-    info->start=v.start; info->end=v.end;
-    info->offset=v.kind==KIND_DIRECT ? v.phys : 0;
-    info->protection=v.prot; info->memory_type=v.type;
-    info->flags=(v.kind==KIND_FLEXIBLE ? 1u : 0) | (v.kind==KIND_DIRECT ? 2u : 0) | (v.kind!=KIND_RESERVED ? 16u : 0);
-    strcpy(info->name, v.kind==KIND_RESERVED ? "reserved" : v.kind==KIND_DIRECT ? "direct" : "flexible");
     __atomic_add_fetch(&queries,1,__ATOMIC_RELAXED);
     read_unlock();
+    VirtualQueryInfo result;
+    memset(&result,0,sizeof(result));
+    result.start=v.start; result.end=v.end;
+    result.offset=v.kind==KIND_DIRECT ? v.phys : 0;
+    result.protection=v.prot; result.memory_type=v.type;
+    result.flags=(v.kind==KIND_FLEXIBLE ? 1u : 0) | (v.kind==KIND_DIRECT ? 2u : 0) | (v.kind!=KIND_RESERVED ? 16u : 0);
+    strcpy(result.name, v.kind==KIND_RESERVED ? "reserved" : v.kind==KIND_DIRECT ? "direct" : "flexible");
+    memcpy(info,&result,sizeof(result));
     return 0;
 }
 static ABI int32_t direct_memory_type(uint64_t phys, int *type, void **start, void **end) {
     read_lock();
     for (int i=0;i<LIMIT;++i) if (blocks[i].used && phys>=blocks[i].start && phys-blocks[i].start<blocks[i].size) {
-        if (type) *type=blocks[i].type;
-        if (start) *start=(void *)(uintptr_t)blocks[i].start;
-        if (end) *end=(void *)(uintptr_t)(blocks[i].start+blocks[i].size);
-        read_unlock(); return 0;
+        const Block b=blocks[i];
+        read_unlock();
+        if (type) *type=b.type;
+        if (start) *start=(void *)(uintptr_t)b.start;
+        if (end) *end=(void *)(uintptr_t)(b.start+b.size);
+        return 0;
     }
     read_unlock();
     return ACCESS;
 }
 static ABI int32_t batch_map2(BatchEntry *entries, int count, int *processed, int flags) {
     if (!entries || count<0) return INVALID;
+    /* Read guest entries before locking too: an input page can fault while GPU page-manager
+     * locks are held by the thread that this operation would otherwise wait for. */
+    BatchEntry *copy=malloc((size_t)(count ? count : 1)*sizeof(*copy));
+    if (!copy) return NO_MEMORY;
+    memcpy(copy,entries,(size_t)count*sizeof(*copy));
     int32_t result=0; int done=0;
     write_lock();
     for (; done<count; ++done) {
-        BatchEntry *e=&entries[done];
+        BatchEntry *e=&copy[done];
         if (memory_log())
             printf("Memory: batch op=%d start=%p length=0x%" PRIx64 " offset=0x%" PRIx64 " prot=0x%x type=%d flags=0x%x\n",
                    (int)e->operation,e->start,(uint64_t)e->length,(uint64_t)e->offset,(unsigned)(uint8_t)e->prot,(int)e->type,flags);
@@ -650,6 +745,8 @@ static ABI int32_t batch_map2(BatchEntry *entries, int count, int *processed, in
         if (result) break;
     }
     write_unlock();
+    for (int i=0;i<done;++i) entries[i].start=copy[i].start;
+    free(copy);
     flush_hooks();
     if (processed) *processed=done;
     return result;
@@ -787,9 +884,20 @@ int runtime_memory_read_backing(uintptr_t address, void *data, uint64_t size) {
     read_unlock();
     return ok;
 }
-/* Writes through the backing view; 0 when part of the range has no backing. */
+/* Writes through the backing view; validate before publication so failure never
+ * leaves a prefix looking like a CPU change in an unresolved GPU shadow. */
 int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t size) {
+    if (size>UINTPTR_MAX-address || (!data && size)) return 0;
+    if (!size) return 1;
     read_lock();
+    const size_t first=vma_index(address);
+    if (first<vma_count && vmas[first].start<=address && vmas[first].kind!=KIND_RESERVED &&
+        size<=vmas[first].end-address) {
+        memcpy(backing_base+vmas[first].phys+(address-vmas[first].start),data,size);
+        read_unlock();
+        return 1;
+    }
+    if (!covered(address,address+size,0)) { read_unlock(); return 0; }
     int ok=1;
     for (uintptr_t at=address, end=address+size; at<end && ok;) {
         size_t i=vma_index(at);
@@ -804,6 +912,9 @@ int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t s
 /* Per-thread cache of recently found regions for the GPU's per-draw queries:
  * entries hold for as long as the table generation they were read at. */
 typedef struct { uint64_t generation; uintptr_t start, end; int kind; } CachedRegion;
+/* Dense Uncharted scenes query many distinct resource mappings per frame. Increase
+ * the set count to reduce conflict evictions while keeping the same bounded two-way
+ * lookup; table_generation still invalidates every entry on VMA edits. */
 enum { REGION_CACHE_SETS=64, REGION_CACHE_WAYS=2 };
 static __thread CachedRegion region_cache[REGION_CACHE_SETS][REGION_CACHE_WAYS];
 static __thread unsigned char region_cache_next[REGION_CACHE_SETS];

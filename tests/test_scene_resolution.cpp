@@ -4,13 +4,26 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+// Vulkan-Hpp's dispatcher base changes layout with NDEBUG. Match the linked
+// renderer's layout; keep this executable's checks explicit below instead.
+#define NDEBUG
 #include "common/slot_vector.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_scene_resolution.h"
+#include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/texture_cache/blit_helper.h"
 #include <vk_mem_alloc.h>
+#undef NDEBUG
+#undef assert
+#define assert(condition) do { if (!(condition)) { \
+    std::fprintf(stderr, "CHECK failed: %s at %s:%d\n", #condition, __FILE__, __LINE__); \
+    std::abort(); } } while (false)
 
 int main() {
     using namespace Vulkan;
@@ -196,6 +209,52 @@ int main() {
         assert(result == 0xff00ff00);
     }
     std::puts("Scene targets: half-resolution mip level proxy roundtrip PASS");
+    // Exercise the actual original GPU dump on synthetic resources, no game data.
+    const auto folder = std::filesystem::temp_directory_path() /
+        ("uncharted-gpu-snapshot-test-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directory(folder);
+    const auto trigger = folder / "capture.trigger";
+    const auto env = [](const char* key, const std::string& value) {
+#ifdef _WIN32
+        assert(_putenv_s(key, value.c_str()) == 0);
+#else
+        assert(setenv(key, value.c_str(), 1) == 0);
+#endif
+    };
+    env("BB_CAPTURE_DIR", folder.string());
+    env("BB_CAPTURE_TRIGGER", trigger.string());
+    env("UNCHARTED_CAPTURE_GPU_BYTES", "1");
+    { std::ofstream arm(trigger); arm << "synthetic test"; }
+    FrameCapture::OnFlip(0);
+    FrameCapture::GpuImage(0xe23c9e31, 0, half, 2, runtime);
+    FrameCapture::GpuImage(0xe23c9e31, 0, half, 2, runtime); // Deduplicate.
+    const auto source = runtime.GetStagingPool().Request(64, VideoCore::MemoryType::HostCached, 16);
+    for (unsigned i = 0; i < 64; ++i) source.mapped[i] = u8(i ^ 0x5a);
+    source.Flush();
+    runtime.AccessBuffer(source.buffer, source.offset, 64,
+                          vk::PipelineStageFlagBits2::eHost, vk::AccessFlagBits2::eHostWrite);
+    FrameCapture::GpuBuffer(0xb20635d6, 1, 0x12340000, source.buffer, source.offset, 64, runtime);
+    unsigned binary_files = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(folder)) {
+        if (entry.path().extension() != ".bin") continue;
+        ++binary_files;
+        std::ifstream file(entry.path(), std::ios::binary);
+        if (entry.path().string().find("_image_") != std::string::npos) {
+            assert(entry.file_size() == 240 * 135 * 4);
+            u32 rgba{};
+            file.read(reinterpret_cast<char*>(&rgba), sizeof(rgba));
+            assert(rgba == 0xff00ff00);
+        } else {
+            assert(entry.file_size() == 64);
+            std::array<u8, 64> data{};
+            file.read(reinterpret_cast<char*>(data.data()), data.size());
+            for (unsigned i = 0; i < data.size(); ++i) assert(data[i] == u8(i ^ 0x5a));
+        }
+        assert(file.good());
+    }
+    assert(binary_files == 2);
+    std::puts("GPU-only image/buffer snapshot: exact known bytes, dedup, no guest writes PASS");
     scheduler.Finish();
     vmaDestroyBuffer(instance.GetAllocator(),readback,allocation);
 }

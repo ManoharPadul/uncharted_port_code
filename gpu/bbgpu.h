@@ -60,10 +60,19 @@ int bbgpu_text_input_poll(char *out_utf8, uint64_t size);
 int bbgpu_savedata_dialog_open(const BbSaveDataDialogRequest *request);
 int bbgpu_savedata_dialog_poll(BbSaveDataDialogResult *result);
 void bbgpu_savedata_dialog_close(void);
+void bbgpu_prompts_controller(int device);
+void bbgpu_trophy_notify(int grade, const char *game, const char *name, const void *png, uint64_t png_size);
 /* 1 while the in-game settings menu is open: the game's pad input is held neutral. */
 int bbgpu_overlay_captures_input(void);
-/* Synchronizes renderer state before an existing Uncharted save slot is mounted. */
-void unchartedport_savedata_handoff(void);
+/* The game reads the controller: the frame start of the low latency mode (NVIDIA Reflex / AMD
+ * Anti-Lag 2, BB_LOW_LATENCY), which may sleep there until the GPU is ready for the next frame. */
+void bbgpu_input_sample(void);
+/* The shader cache's last writes, before the process ends without destructors (runtime_quit). */
+void bbgpu_prepare_exit(void);
+/* Button prompts (button_prompts.cpp), the device used last: 0 keyboard or mouse (pictures of the
+ * bound keys), 1 a PlayStation controller (the game's own buttons), 2 an Xbox or other controller
+ * (Xbox buttons). */
+void bbgpu_prompts_controller(int device);
 /* Mouse controls: look=1 captures the cursor while the game window has the focus (relative
  * mode). sample returns the motion (pixels) and wheel steps since the last call and the held
  * buttons (1 left, 2 right, 4 middle, 8 X1, 16 X2); 1 while the cursor is captured. */
@@ -72,6 +81,9 @@ void bbgpu_mouse_configure(int look);
  * it is; 0 before the first frame with a known camera. */
 int bbgpu_camera_yaw(float *yaw_degrees, double *age_seconds);
 int bbgpu_mouse_sample(float *dx, float *dy, uint32_t *buttons, int *wheel);
+/* In-game trophy notice (the overlay draws it for a few seconds, one at a time): grade 1 platinum,
+ * 2 gold, 3 silver, 4 bronze; png is the trophy's icon (a PNG file) or empty. */
+void bbgpu_trophy_notify(int grade, const char *game, const char *name, const void *png, uint64_t png_size);
 /* Number of symbols registered by the vendored libraries (diagnostics). */
 unsigned bbgpu_symbol_count(void);
 #ifdef __cplusplus

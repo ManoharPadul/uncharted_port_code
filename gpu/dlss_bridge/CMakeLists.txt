@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 IFreemz (shadps4_dlss bridge), bbport contributors
 # SPDX-License-Identifier: MIT
 #
-# bbport_dlss.dll links the NVIDIA DLSS SDK (MSVC only) and is built separately from the port:
+# uncharted_dlss.dll links the NVIDIA DLSS SDK (MSVC only) and is built separately from the port:
 #   cmake -S gpu/dlss_bridge -B out/dlss-bridge -G "Visual Studio 17 2022" -A x64 \
 #         -DDLSS_SDK_ROOT=<github.com/NVIDIA/DLSS checkout> -DVULKAN_INCLUDE=<Vulkan-Headers include>
 #   cmake --build out/dlss-bridge --config Release

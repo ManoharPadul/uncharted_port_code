@@ -11,11 +11,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
+#include <utility>
 
 #include <vk_mem_alloc.h>
 
 #include "bbport_settings.h"
+#include "bbport_threads.h"
+#include "common/thread.h"
 #include "bbport_toggles.h"
+#include <chrono>
 #include "ffx_vk_portable.h"
 #include "video_core/host_shaders/upscale_merge_comp.h"
 #include "video_core/host_shaders/upscale_reactive_comp.h"
@@ -155,7 +160,68 @@ void PrintIssues(const char* what, u64 issues) {
     std::printf("\n");
 }
 
+FfxVkPortableDeviceInfo MakeDeviceInfo(const Instance& instance) {
+    FfxVkPortableDeviceInfo device_info{};
+    device_info.structSize = sizeof(device_info);
+    device_info.instance = instance.GetInstance();
+    device_info.physicalDevice = instance.GetPhysicalDevice();
+    device_info.device = instance.GetDevice();
+    device_info.getDeviceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
+    device_info.queue = instance.GetGraphicsQueue();
+    device_info.queueFamilyIndex = instance.GetGraphicsQueueFamilyIndex();
+    device_info.shaderFloat16Enabled = instance.IsShaderFloat16Enabled();
+    device_info.subgroupSizeControlEnabled = instance.IsSubgroupSizeControlEnabled();
+    device_info.synchronization2Enabled = VK_TRUE;
+    device_info.shaderStorageImageWriteWithoutFormatEnabled = VK_TRUE;
+    return device_info;
+}
+
+FfxVkPortableUpscaleCreateInfo MakeCreateInfo(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
+    FfxVkPortableUpscaleCreateInfo create_info{};
+    create_info.structSize = sizeof(create_info);
+    // Native AA runs on the HDR scene color; scaled presets on the game's tonemapped frame.
+    create_info.flags = hdr ? FFX_VK_PORTABLE_CONTEXT_HDR_COLOR_INPUT |
+                                  FFX_VK_PORTABLE_CONTEXT_AUTO_EXPOSURE
+                            : 0;
+    create_info.maxRenderSize = {w, h};
+    create_info.maxOutputSize = {ow, oh};
+    return create_info;
+}
+
 } // namespace
+
+void TemporalUpscaler::StartContextPrecreate(u32 w, u32 h, u32 ow, u32 oh, bool hdr,
+                                             bool make_context) {
+    precreate_started = true;
+    const FfxVkPortableDeviceInfo device_info = MakeDeviceInfo(instance);
+    const FfxVkPortableUpscaleCreateInfo create_info = MakeCreateInfo(w, h, ow, oh, hdr);
+    make_context = make_context && !ffxVkPortableValidateUpscaleCreateInfo(&create_info);
+    precreate_thread = std::jthread([this, device_info, create_info, w, h, ow, oh, hdr,
+                                     make_context] {
+        Common::SetCurrentThreadName("bb:FsrContext");
+        BbThreads::MakeBelowNormal();
+        const auto start = std::chrono::steady_clock::now();
+        // The pipelines do not depend on the size and are needed by every provider.
+        CreatePipelines();
+        std::printf("Upscaler: pipelines made ahead of the scene in %.1f ms\n",
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                              start)
+                        .count());
+        if (!make_context) {
+            return;
+        }
+        FfxVkPortableUpscaleContext* created = nullptr;
+        if (ffxVkPortableUpscaleContextCreate(&device_info, &create_info, &created) !=
+            FFX_VK_PORTABLE_OK) {
+            return;
+        }
+        precreated = {created, w, h, ow, oh, hdr};
+        std::printf("Upscaler: FSR 3 context %ux%u made ahead of the scene in %.1f ms\n", ow, oh,
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                              start)
+                        .count());
+    });
+}
 
 TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& scheduler_,
                                    VideoCore::TextureCache& texture_cache_, Runtime& runtime_,
@@ -169,9 +235,30 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
     {
         const Dlss* dlss = Dlss::Get();
         static std::string problem;
-        problem = !dlss ? "bbport_dlss.dll and nvngx_dlss.dll are not installed"
+        problem = !dlss ? "uncharted_dlss.dll and nvngx_dlss.dll are not installed"
                         : dlss->Problem();
         BbSettings::ConfigureDlssSupport(dlss && dlss->Available(), problem.c_str());
+        if (!BbSettings::Get().dlss_nr_requested) {
+            BbSettings::ConfigureDlssNrSupport(BbSettings::DlssNrOff, nullptr);
+        } else if (!dlss) {
+            BbSettings::ConfigureDlssNrSupport(
+                BbSettings::DlssNrUnsupported,
+                "NVIDIA NGX bridge/runtime DLLs are missing from the build bin folder");
+        } else if (dlss->NeuralAvailable()) {
+            BbSettings::ConfigureDlssNrSupport(BbSettings::DlssNrReady, nullptr);
+        } else {
+            const std::string nr_problem = dlss->NeuralProblem();
+            BbSettings::ConfigureDlssNrSupport(
+                BbSettings::DlssNrUnsupported,
+                nr_problem.empty() ? "NGX feature 18 did not pass runtime or Vulkan checks"
+                                   : nr_problem.c_str());
+        }
+    }
+    {
+        const Xess* xess = Xess::Get();
+        static std::string problem;
+        problem = !xess ? "libxess.dll is not installed (Intel XeSS SDK)" : xess->Problem();
+        BbSettings::ConfigureXessSupport(xess && xess->Available(), problem.c_str());
     }
     // Available unless BB_UPSCALER=none; on/off and the parameters are the menu's settings.
     const char* env = std::getenv("BB_UPSCALER");
@@ -219,11 +306,33 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
                     "%016llx\n",
                     BbSettings::Get().upscaler != BbSettings::UpscalerOff ? "on" : "off",
                     static_cast<unsigned long long>(trigger_hash));
+        // The driver FSR runs on, at its start: a fault in the FSR pass leaves no other trace
+        // in the log (gameplay as noise on RADV PHOENIX, 2026-10-18).
+        const auto driver_id = static_cast<unsigned>(instance.GetDriverID());
+        std::printf("Upscaler: FSR 3.1 on %s, driver %s (id %u)\n",
+                    std::string(instance.GetModelName()).c_str(),
+                    // GetDriverVersionName only reads the properties; it is just not const.
+                    const_cast<Instance&>(instance).GetDriverVersionName().c_str(), driver_id);
+        if (BbSettings::Get().upscaler == BbSettings::UpscalerFsr3 &&
+            !BbSettings::FsrDriverValidated(driver_id)) {
+            std::printf("Upscaler: WARNING: FSR 3.1 has not been checked on this driver; if the "
+                        "scene shows noise or garbage, set anti-aliasing to Off\n");
+        }
+        std::fflush(stdout);
     }
 }
 
 TemporalUpscaler::~TemporalUpscaler() {
+    precreate_thread = {}; // joins
+    if (precreated.context) {
+        ffxVkPortableUpscaleContextDestroy(precreated.context);
+        precreated.context = nullptr;
+    }
     if (resources_ready) scheduler.Finish();
+    if (BbSettings::Get().dlss_nr_requested) {
+        if (Dlss* dlss = Dlss::Get())
+            dlss->ReleaseNeuralFeature();
+    }
     if (context) {
         scheduler.Finish();
         ffxVkPortableUpscaleContextDestroy(context);
@@ -236,13 +345,14 @@ bool TemporalUpscaler::Active() const {
            (BbSettings::Get().upscaler == BbSettings::UpscalerFsr3 ||
             BbSettings::IsFsr4(BbSettings::Get().upscaler) ||
             BbSettings::Get().upscaler == BbSettings::UpscalerTaa ||
-            BbSettings::Get().upscaler == BbSettings::UpscalerDlss) &&
+            BbSettings::Get().upscaler == BbSettings::UpscalerDlss ||
+            BbSettings::Get().upscaler == BbSettings::UpscalerXess || UseNeural()) &&
            !BbToggle::Disabled(1u << 24);
 }
 
 bool TemporalUpscaler::ReactiveOn() const {
     // FSR 4 takes no reactive mask: the opaque snapshot and the mask pass would be wasted.
-    return BbSettings::Get().reactive && !BbToggle::Disabled(1u << 27) && !UseFsr4() && !UseDlss() &&
+    return BbSettings::Get().reactive && !BbToggle::Disabled(1u << 27) && !UseFsr4() && !UseDlss() && !UseXess() &&
            BbSettings::Get().upscaler != BbSettings::UpscalerTaa;
 }
 
@@ -323,10 +433,19 @@ bool TemporalUpscaler::OnFrameStart() {
     // Dynamic scene resolution scaling (live preset switching) works on all GPUs.
     // On GPUs without D32S8 blit support, UI depth is cleared instead of copied from scene.
     if (!scaled_session) {
-        scene_targets.SetSize(SceneResolution::ForPreset(active ? preset : 0,
+        // Neural Rendering alone is not an upscaler: keep its scene color, depth and motion at
+        // matching native size when the user's separate anti-aliasing choice is Off.
+        const bool temporal_upscale = settings.upscaler != BbSettings::UpscalerOff;
+        scene_targets.SetSize(SceneResolution::ForPreset(active && temporal_upscale ? preset : 0,
                                                         {target_width, target_height}));
         render_width = scene_targets.Size().width;
         render_height = scene_targets.Size().height;
+        // Native AA (the only mode of this game) runs at the game's size on the HDR scene color:
+        // make the FSR 3 context for it now, behind the menus, instead of at the first 3D scene.
+        if (!precreate_started && enabled && !std::getenv("BB_NO_PRECREATE")) {
+            StartContextPrecreate(render_width, render_height, render_width, render_height, true,
+                                  upscaler == BbSettings::UpscalerFsr3);
+        }
     }
     BbSettings::Get().active_render_width = Scaled() ? render_width : scene_targets.Size().width;
     BbSettings::Get().active_render_height = Scaled() ? render_height : scene_targets.Size().height;
@@ -395,20 +514,31 @@ void TemporalUpscaler::OnDispatch(u64 cs_hash) {
 }
 
 bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
-    // DLSS, like FSR 4, has its own context: no portable FSR 3 context is made.
-    const bool use_fsr4 = UseFsr4() || UseDlss();
+    // DLSS and XeSS, like FSR 4, have their own context: no portable FSR 3 context is made.
+    const bool use_fsr4 = UseFsr4() || UseDlss() || UseXess();
+    const bool use_fsr3 = BbSettings::Get().upscaler == BbSettings::UpscalerFsr3;
     const bool use_taa = BbSettings::Get().upscaler == BbSettings::UpscalerTaa;
     if (use_taa && (w != ow || h != oh)) {
         std::printf("TAA: remove BB_RENDER_RES to use native-resolution TAA\n");
         return false;
     }
     if (resources_ready && w == width && h == height && ow == out_width && oh == out_height &&
-        hdr == context_hdr && use_fsr4 == resources_fsr4 && use_taa == resources_taa) {
+        hdr == context_hdr && use_fsr4 == resources_fsr4 && use_fsr3 == resources_fsr3 &&
+        use_taa == resources_taa) {
         return true;
     }
     const auto device = instance.GetDevice();
+    const auto t_begin = std::chrono::steady_clock::now();
+    double ctx_ms = 0.0;
+    bool adopted = false;
     // FSR 4 owns no portable FSR 3 context, but its images can still be in flight.
     scheduler.Finish();
+    if (BbSettings::Get().dlss_nr_requested) {
+        if (Dlss* dlss = Dlss::Get())
+            dlss->ReleaseNeuralFeature();
+    }
+    const double finish_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_begin).count();
     resources_ready = false;
     if (context) {
         ffxVkPortableUpscaleContextDestroy(context);
@@ -420,44 +550,44 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
     out_height = oh;
     context_hdr = hdr;
 
-    FfxVkPortableDeviceInfo device_info{};
-    device_info.structSize = sizeof(device_info);
-    device_info.instance = instance.GetInstance();
-    device_info.physicalDevice = instance.GetPhysicalDevice();
-    device_info.device = device;
-    device_info.getDeviceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
-    device_info.queue = instance.GetGraphicsQueue();
-    device_info.queueFamilyIndex = instance.GetGraphicsQueueFamilyIndex();
-    device_info.shaderFloat16Enabled = instance.IsShaderFloat16Enabled();
-    device_info.subgroupSizeControlEnabled = instance.IsSubgroupSizeControlEnabled();
-    device_info.synchronization2Enabled = VK_TRUE;
-    device_info.shaderStorageImageWriteWithoutFormatEnabled = VK_TRUE;
-
-    FfxVkPortableUpscaleCreateInfo create_info{};
-    create_info.structSize = sizeof(create_info);
-    // Native AA runs on the HDR scene color; scaled presets on the game's tonemapped frame.
-    create_info.flags = hdr ? FFX_VK_PORTABLE_CONTEXT_HDR_COLOR_INPUT |
-                                  FFX_VK_PORTABLE_CONTEXT_AUTO_EXPOSURE
-                            : 0;
-    create_info.maxRenderSize = {w, h};
-    create_info.maxOutputSize = {ow, oh};
+    // The context made ahead of the scene (StartContextPrecreate), if it is the one wanted now.
+    precreate_thread = {}; // joins: a creation still running is waited for
+    if (precreated.context &&
+        (!use_fsr3 || precreated.width != w || precreated.height != h ||
+         precreated.out_width != ow || precreated.out_height != oh || precreated.hdr != hdr)) {
+        ffxVkPortableUpscaleContextDestroy(precreated.context);
+        precreated.context = nullptr;
+    }
+    const FfxVkPortableDeviceInfo device_info = MakeDeviceInfo(instance);
+    const FfxVkPortableUpscaleCreateInfo create_info = MakeCreateInfo(w, h, ow, oh, hdr);
     // FSR 4 has its own model context (vk_fsr4); the images below are shared.
-    if (!use_fsr4 && !use_taa) {
-        if (const u64 issues = ffxVkPortableValidateUpscaleCreateInfo(&create_info)) {
-            PrintIssues("create info", issues);
-            return false;
-        }
-        if (ffxVkPortableUpscaleContextCreate(&device_info, &create_info, &context) !=
-            FFX_VK_PORTABLE_OK) {
-            std::printf("Upscaler: FSR 3 context creation failed\n");
-            context = nullptr;
-            return false;
+    if (use_fsr3) {
+        if (precreated.context) {
+            context = std::exchange(precreated.context, nullptr);
+            adopted = true;
+        } else {
+            if (const u64 issues = ffxVkPortableValidateUpscaleCreateInfo(&create_info)) {
+                PrintIssues("create info", issues);
+                return false;
+            }
+            const auto t_ctx = std::chrono::steady_clock::now();
+            const auto created =
+                ffxVkPortableUpscaleContextCreate(&device_info, &create_info, &context);
+            ctx_ms = std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - t_ctx)
+                         .count();
+            if (created != FFX_VK_PORTABLE_OK) {
+                std::printf("Upscaler: FSR 3 context creation failed\n");
+                context = nullptr;
+                return false;
+            }
         }
     }
 
     const auto allocator = instance.GetAllocator();
     motion_view.reset();
     output_view.reset();
+    nr_output_view.reset();
     motion_image = VideoCore::UniqueImage(device, allocator);
     motion_image.Create(vk::ImageCreateInfo{
         .imageType = vk::ImageType::e2D,
@@ -483,12 +613,35 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
                  vk::ImageUsageFlagBits::eTransferSrc,
         .initialLayout = vk::ImageLayout::eUndefined,
     });
+    nr_output_image = VideoCore::UniqueImage{};
+    if (BbSettings::Get().dlss_nr_requested) {
+        nr_output_image = VideoCore::UniqueImage(device, allocator);
+        nr_output_image.Create(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e2D,
+            .format = vk::Format::eR16G16B16A16Sfloat,
+            .extent = {w, h, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        });
+    }
     output_view = Check(device.createImageViewUnique({
         .image = vk::Image(output_image),
         .viewType = vk::ImageViewType::e2D,
         .format = vk::Format::eR16G16B16A16Sfloat,
         .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
     }));
+    if (BbSettings::Get().dlss_nr_requested) {
+        nr_output_view = Check(device.createImageViewUnique({
+            .image = vk::Image(nr_output_image),
+            .viewType = vk::ImageViewType::e2D,
+            .format = vk::Format::eR16G16B16A16Sfloat,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        }));
+    }
     motion_view = Check(device.createImageViewUnique({
         .image = vk::Image(motion_image),
         .viewType = vk::ImageViewType::e2D,
@@ -537,11 +690,16 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
         }
     }
     taa_next = 0;
+    const auto t_pipes = std::chrono::steady_clock::now();
     CreatePipelines();
+    const double pipes_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pipes).count();
     opaque_valid = false;
     reset = true;
+    nr_scene_seen = false;
     resources_ready = true;
     resources_fsr4 = use_fsr4;
+    resources_fsr3 = use_fsr3;
     resources_taa = use_taa;
     if (use_taa) {
         std::printf("TAA: context %ux%u -> %ux%u (%s), no FSR model\n", w, h, ow, oh,
@@ -552,11 +710,20 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
         std::printf("Upscaler: FSR 4 inputs %ux%u -> %ux%u\n", w, h, ow, oh);
         return true;
     }
+    if (!use_fsr3) {
+        return true;
+    }
     FfxVkPortableMemoryUsage usage{};
     usage.structSize = sizeof(usage);
     ffxVkPortableUpscaleContextGetMemoryUsage(context, &usage);
-    std::printf("Upscaler: FSR 3 context %ux%u -> %ux%u (%s), %.1f MB\n", w, h, ow, oh,
-                hdr ? "HDR scene color" : "tonemapped frame", usage.totalUsageInBytes / 1e6);
+    std::printf("Upscaler: FSR 3 context %ux%u -> %ux%u (%s), %.1f MB, %.1f ms on the GPU thread "
+                "(wait for the GPU %.1f, context %.1f, pipelines %.1f%s)\n",
+                w, h, ow, oh, hdr ? "HDR scene color" : "tonemapped frame",
+                usage.totalUsageInBytes / 1e6,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                          t_begin)
+                    .count(),
+                finish_ms, ctx_ms, pipes_ms, adopted ? "; context made ahead of the scene" : "");
     return true;
 }
 
@@ -756,8 +923,12 @@ void TemporalUpscaler::RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color,
 void TemporalUpscaler::ExtraSharpen(vk::CommandBuffer cmdbuf, vk::Image target, bool ldr, u32 w,
                                     u32 h) {
     const auto& settings = BbSettings::Get();
-    const float extra = std::clamp(settings.sharpness.load(), 0.0f, 2.0f) - 1.0f;
-    if (!settings.sharpen || extra <= 0.0f) {
+    const float sharpness = std::clamp(settings.sharpness.load(), 0.0f, 2.0f);
+    // XeSS VK has no sharpening parameter. Use the port's RCAS pass for its full 0..2 slider;
+    // DLSS and FSR already sharpen up to 1 in their provider, and this only adds values above 1.
+    const float strength = settings.upscaler == BbSettings::UpscalerXess ? sharpness
+                                                                         : sharpness - 1.0f;
+    if (!settings.sharpen || strength <= 0.0f) {
         return;
     }
     const auto device = instance.GetDevice();
@@ -837,7 +1008,7 @@ void TemporalUpscaler::ExtraSharpen(vk::CommandBuffer cmdbuf, vk::Image target, 
     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *taa_sharpen_pipeline_layout, 0,
                                 writes);
     cmdbuf.pushConstants(*taa_sharpen_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
-                         sizeof(extra), &extra);
+                         sizeof(strength), &strength);
     cmdbuf.dispatch((w + 7) / 8, (h + 7) / 8, 1);
     image_barrier(target, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                   vk::AccessFlagBits2::eShaderStorageWrite, all, rw);
@@ -1103,6 +1274,39 @@ void TemporalUpscaler::Run() {
                 vk::ImageLayout::eGeneral, all, vk::AccessFlagBits2::eShaderRead);
 
     const bool has_reactive = mask_ready || RecordReactive(input_color_view);
+    vk::Format input_color_format = color.info.pixel_format;
+    vk::ImageUsageFlags input_color_usage = color.usage_flags;
+    bool nr_dispatched = false;
+    if (UseNeural()) {
+        if (BbSettings::Get().upscaler == BbSettings::UpscalerOff && (w != ow || h != oh)) {
+            BbSettings::ConfigureDlssNrSupport(
+                BbSettings::DlssNrUnsupported,
+                "NR-only mode currently requires native render and output sizes");
+        } else {
+            own_barrier(vk::Image(nr_output_image), vk::ImageLayout::eUndefined, all,
+                        vk::AccessFlagBits2::eNone, vk::ImageLayout::eGeneral,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderWrite);
+            nr_dispatched = RecordNeural(
+                cmdbuf,
+                {input_color, input_color_view, input_color_format,
+                 vk::ImageAspectFlagBits::eColor, w, h},
+                {input_depth, input_depth_view, depth_format,
+                 vk::ImageAspectFlagBits::eDepth, w, h},
+                w, h, scene_color, camera_motion.Depth());
+            if (nr_dispatched) {
+                own_barrier(vk::Image(nr_output_image), vk::ImageLayout::eGeneral,
+                            vk::PipelineStageFlagBits2::eComputeShader,
+                            vk::AccessFlagBits2::eShaderWrite, vk::ImageLayout::eGeneral,
+                            all, vk::AccessFlagBits2::eShaderRead);
+                input_color = vk::Image(nr_output_image);
+                input_color_view = *nr_output_view;
+                input_color_format = vk::Format::eR16G16B16A16Sfloat;
+                input_color_usage = vk::ImageUsageFlagBits::eStorage |
+                                    vk::ImageUsageFlagBits::eSampled;
+            }
+        }
+    }
 
     const auto now = std::chrono::steady_clock::now();
     float frame_ms = std::chrono::duration<float, std::milli>(now - last_frame).count();
@@ -1121,15 +1325,21 @@ void TemporalUpscaler::Run() {
     } else if (UseDlss()) {
         dispatched = RecordDlss(
             cmdbuf,
-            {input_color, input_color_view, color.info.pixel_format, vk::ImageAspectFlagBits::eColor, w, h},
+            {input_color, input_color_view, input_color_format, vk::ImageAspectFlagBits::eColor, w, h},
             {input_depth, input_depth_view, depth_format, vk::ImageAspectFlagBits::eDepth, w, h}, w, h,
             ow, oh, frame_ms, true);
-    } else {
+    } else if (UseXess()) {
+        dispatched = RecordXess(
+            cmdbuf,
+            {input_color, input_color_view, input_color_format, vk::ImageAspectFlagBits::eColor, w, h},
+            {input_depth, input_depth_view, depth_format, vk::ImageAspectFlagBits::eDepth, w, h}, w, h,
+            ow, oh, true);
+    } else if (BbSettings::Get().upscaler == BbSettings::UpscalerFsr3) {
         FfxVkPortableUpscaleDispatchInfo info{};
         info.structSize = sizeof(info);
         info.commandBuffer = cmdbuf;
-        info.color = Describe(input_color, color.info.pixel_format, w, h,
-                              color.usage_flags, vk::ImageAspectFlagBits::eColor,
+        info.color = Describe(input_color, input_color_format, w, h,
+                              input_color_usage, vk::ImageAspectFlagBits::eColor,
                               FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
         info.depth = Describe(input_depth, depth_format, w, h, depth.usage_flags,
                               vk::ImageAspectFlagBits::eDepth,
@@ -1193,20 +1403,23 @@ void TemporalUpscaler::Run() {
             dispatched = true;
         }
     }
-    if (dispatched) {
+    if (dispatched || nr_dispatched) {
         reset = false;
         dispatched_last_frame = true;
-        if (BbSettings::Get().upscaler != BbSettings::UpscalerTaa) {
+        if (dispatched && BbSettings::Get().upscaler != BbSettings::UpscalerTaa) {
             ExtraSharpen(cmdbuf, vk::Image(output_image), false, ow, oh);
         }
         // The result replaces the scene color's RGB (its alpha carries data for the post).
-        own_barrier(vk::Image(output_image), vk::ImageLayout::eGeneral, all, rw,
+        const vk::Image result_image = dispatched ? vk::Image(output_image)
+                                                   : vk::Image(nr_output_image);
+        const vk::ImageView result_view = dispatched ? *output_view : *nr_output_view;
+        own_barrier(result_image, vk::ImageLayout::eGeneral, all, rw,
                     vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                     vk::AccessFlagBits2::eShaderRead);
         runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                         vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
         runtime.FlushBarriers();
-        const vk::DescriptorImageInfo out_info{.imageView = *output_view,
+        const vk::DescriptorImageInfo out_info{.imageView = result_view,
                                                .imageLayout = vk::ImageLayout::eGeneral};
         const vk::DescriptorImageInfo scene_info{.imageView = color_view,
                                                  .imageLayout = vk::ImageLayout::eGeneral};
@@ -1674,6 +1887,34 @@ void TemporalUpscaler::RunScaled() {
             vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
             vk::ImageLayout::eGeneral, all, vk::AccessFlagBits2::eShaderRead);
 
+    vk::Format input_color_format = color.info.pixel_format;
+    vk::ImageUsageFlags input_color_usage = color.usage_flags;
+    bool nr_dispatched = false;
+    if (UseNeural()) {
+        barrier(vk::Image(nr_output_image), vk::ImageAspectFlagBits::eColor,
+                vk::ImageLayout::eUndefined, all, vk::AccessFlagBits2::eNone,
+                vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+                vk::AccessFlagBits2::eShaderWrite);
+        nr_dispatched = RecordNeural(
+            cmdbuf,
+            {color_image, color_view, input_color_format, vk::ImageAspectFlagBits::eColor, w, h},
+            {depth_image, depth_view, depth_format, vk::ImageAspectFlagBits::eDepth, w, h},
+            w, h, ldr_target, camera_motion.Depth());
+        if (nr_dispatched) {
+            barrier(vk::Image(nr_output_image), vk::ImageAspectFlagBits::eColor,
+                    vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+                    vk::AccessFlagBits2::eShaderWrite, vk::ImageLayout::eGeneral, all,
+                    vk::AccessFlagBits2::eShaderRead);
+            color_image = vk::Image(nr_output_image);
+            color_view = *nr_output_view;
+            input_color_format = vk::Format::eR16G16B16A16Sfloat;
+            input_color_usage = vk::ImageUsageFlagBits::eStorage |
+                                vk::ImageUsageFlagBits::eSampled;
+            source_width = w;
+            source_height = h;
+        }
+    }
+
     const auto now = std::chrono::steady_clock::now();
     float frame_ms = std::chrono::duration<float, std::milli>(now - last_frame).count();
     if (frame_ms <= 0.0f || frame_ms > 200.0f) {
@@ -1682,7 +1923,41 @@ void TemporalUpscaler::RunScaled() {
     last_frame = now;
 
     // bbport: FSR 4 writes its HDR-format output, copied into the output-size UI image.
-    if (UseFsr4() || UseDlss() || BbSettings::Get().upscaler == BbSettings::UpscalerTaa) {
+    const bool nr_only = nr_dispatched && BbSettings::Get().upscaler == BbSettings::UpscalerOff;
+    if (nr_only) {
+        barrier(vk::Image(nr_output_image), vk::ImageAspectFlagBits::eColor,
+                vk::ImageLayout::eGeneral, all, vk::AccessFlagBits2::eShaderRead,
+                vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eBlit,
+                vk::AccessFlagBits2::eTransferRead);
+        barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor,
+                vk::ImageLayout::eGeneral, all, rw, vk::ImageLayout::eGeneral,
+                vk::PipelineStageFlagBits2::eBlit, vk::AccessFlagBits2::eTransferWrite);
+        const vk::ImageBlit region{
+            .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .srcOffsets = std::array{vk::Offset3D{0, 0, 0},
+                                     vk::Offset3D{s32(w), s32(h), 1}},
+            .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .dstOffsets = std::array{vk::Offset3D{0, 0, 0},
+                                     vk::Offset3D{s32(ow), s32(oh), 1}},
+        };
+        cmdbuf.blitImage(vk::Image(nr_output_image), vk::ImageLayout::eGeneral,
+                         vk::Image(ui_image), vk::ImageLayout::eGeneral, region,
+                         vk::Filter::eNearest);
+        barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor,
+                vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eBlit,
+                vk::AccessFlagBits2::eTransferWrite, vk::ImageLayout::eGeneral,
+                vk::PipelineStageFlagBits2::eColorAttachmentOutput, color_access);
+        reset = false;
+        dispatched_last_frame = true;
+        done_this_frame = true;
+        ui_phase = true;
+        ui_color = ldr_target;
+        ui_depth = camera_motion.Depth();
+        return;
+    }
+
+    if (UseFsr4() || UseDlss() || UseXess() ||
+        BbSettings::Get().upscaler == BbSettings::UpscalerTaa) {
         barrier(vk::Image(output_image), vk::ImageAspectFlagBits::eColor,
                 vk::ImageLayout::eUndefined, all, vk::AccessFlagBits2::eNone,
                 vk::ImageLayout::eGeneral, all, rw);
@@ -1691,11 +1966,18 @@ void TemporalUpscaler::RunScaled() {
             RecordTaa(cmdbuf, color_view, depth_view);
         } else if (UseDlss()) {
             ok4 = RecordDlss(cmdbuf,
-                             {color_image, color_view, color.info.pixel_format,
+                             {color_image, color_view, input_color_format,
                               vk::ImageAspectFlagBits::eColor, source_width, source_height},
                              {depth_image, depth_view, depth_format, vk::ImageAspectFlagBits::eDepth,
                               source_width, source_height},
                              w, h, ow, oh, frame_ms, false);
+        } else if (UseXess()) {
+            ok4 = RecordXess(cmdbuf,
+                             {color_image, color_view, input_color_format,
+                              vk::ImageAspectFlagBits::eColor, source_width, source_height},
+                             {depth_image, depth_view, depth_format, vk::ImageAspectFlagBits::eDepth,
+                              source_width, source_height},
+                             w, h, ow, oh, false);
         } else {
             ok4 = RecordFsr4(cmdbuf, {color_image, color_view, source_width, source_height},
                             {depth_image, depth_view, source_width, source_height}, w, h, ow,
@@ -1764,8 +2046,8 @@ void TemporalUpscaler::RunScaled() {
     FfxVkPortableUpscaleDispatchInfo info{};
     info.structSize = sizeof(info);
     info.commandBuffer = cmdbuf;
-    info.color = Describe(color_image, color.info.pixel_format, source_width, source_height,
-                          color.usage_flags, vk::ImageAspectFlagBits::eColor,
+    info.color = Describe(color_image, input_color_format, source_width, source_height,
+                          input_color_usage, vk::ImageAspectFlagBits::eColor,
                           FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
     info.depth = Describe(depth_image, depth_format, source_width, source_height, depth.usage_flags,
                           vk::ImageAspectFlagBits::eDepth,
@@ -2053,6 +2335,13 @@ bool TemporalUpscaler::UseDlss() const {
            !dlss_failed;
 }
 
+bool TemporalUpscaler::UseNeural() const {
+    const Dlss* dlss = Dlss::Get();
+    return BbSettings::Get().dlss_nr_requested && dlss && dlss->NeuralRequested() &&
+           BbSettings::Get().dlss_nr_status != BbSettings::DlssNrUnsupported &&
+           dlss->NeuralAvailable();
+}
+
 bool TemporalUpscaler::RecordDlss(vk::CommandBuffer cmdbuf, const Dlss::Resource& color,
                                   const Dlss::Resource& depth, u32 w, u32 h, u32 ow, u32 oh,
                                   float frame_ms, bool hdr) {
@@ -2068,8 +2357,10 @@ bool TemporalUpscaler::RecordDlss(vk::CommandBuffer cmdbuf, const Dlss::Resource
     }
     if (ok) {
         // The jitter and motion vectors FSR 3 gets: render pixels, current to previous.
-        const float sign = BbToggle::Disabled(1u << 26) ? -1.0f : 1.0f;
         const auto& settings = BbSettings::Get();
+        const bool invert_jitter = settings.dlss_xess_invert_jitter.load() ^
+                                   BbToggle::Disabled(1u << 26);
+        const float sign = invert_jitter ? -1.0f : 1.0f;
         ok = dlss->Evaluate(cmdbuf, {
             .color = color,
             .depth = depth,
@@ -2088,6 +2379,139 @@ bool TemporalUpscaler::RecordDlss(vk::CommandBuffer cmdbuf, const Dlss::Resource
         std::printf("Upscaler: DLSS failed; falling back to FSR 3.1\n");
         BbSettings::Get().upscaler = BbSettings::UpscalerFsr3;
         dlss_failed = true; // EnsureResources creates the FSR 3 context next frame
+        reset = true;
+    }
+    return ok;
+}
+
+bool TemporalUpscaler::RecordNeural(vk::CommandBuffer cmdbuf, const Dlss::Resource& color,
+                                    const Dlss::Resource& depth, u32 w, u32 h,
+                                    VideoCore::ImageId color_id, VideoCore::ImageId depth_id) {
+    Dlss* dlss = Dlss::Get();
+    if (!dlss || !UseNeural())
+        return false;
+    if (color.width != w || color.height != h || depth.width != w || depth.height != h) {
+        const std::string problem = "DLSS-NR needs matching color, depth and motion sizes; this frame was skipped";
+        BbSettings::ConfigureDlssNrSupport(BbSettings::DlssNrUnsupported, problem.c_str());
+        return false;
+    }
+    const Dlss::NeuralFeatureDesc desc{w, h};
+    if (!dlss->HasNeuralFeature(desc)) {
+        // On resize the previous feature can still be referenced by submitted Vulkan work.
+        scheduler.WaitSubmitted();
+        dlss->ReleaseNeuralFeature();
+        if (!dlss->CreateNeuralFeature(cmdbuf, desc)) {
+            const std::string problem = dlss->NeuralProblem();
+            BbSettings::ConfigureDlssNrSupport(
+                BbSettings::DlssNrUnsupported,
+                problem.empty() ? "NGX could not create feature 18" : problem.c_str());
+            return false;
+        }
+        reset = true;
+    }
+    const bool scene_changed = nr_scene_seen &&
+                               (nr_scene_color != color_id || nr_scene_depth != depth_id);
+    nr_scene_color = color_id;
+    nr_scene_depth = depth_id;
+    nr_scene_seen = true;
+    const bool ok = dlss->EvaluateNeural(cmdbuf, {
+        .color = color,
+        .depth = depth,
+        .motion = {vk::Image(motion_image), *motion_view, vk::Format::eR16G16Sfloat,
+                   vk::ImageAspectFlagBits::eColor, w, h},
+        .output = {vk::Image(nr_output_image), *nr_output_view,
+                   vk::Format::eR16G16B16A16Sfloat, vk::ImageAspectFlagBits::eColor, w, h},
+        .reset = reset || scene_changed,
+        .depth_inverted = false,
+        .motion_scale_x = 1.0f,
+        .motion_scale_y = 1.0f,
+    });
+    if (!ok) {
+        const std::string problem = dlss->NeuralProblem();
+        BbSettings::ConfigureDlssNrSupport(
+            BbSettings::DlssNrUnsupported,
+            problem.empty() ? "NGX feature 18 evaluation failed; the game image was kept" : problem.c_str());
+        return false;
+    }
+    BbSettings::ConfigureDlssNrSupport(BbSettings::DlssNrRunning, nullptr);
+    return true;
+}
+
+bool TemporalUpscaler::UseXess() const {
+    const Xess* xess = Xess::Get();
+    return BbSettings::Get().upscaler == BbSettings::UpscalerXess && xess && xess->Available() &&
+           !xess_failed;
+}
+
+bool TemporalUpscaler::RecordXess(vk::CommandBuffer cmdbuf, const Xess::Resource& color,
+                                  const Xess::Resource& depth, u32 w, u32 h, u32 ow, u32 oh,
+                                  bool hdr) {
+    Xess* xess = Xess::Get();
+    const Xess::FeatureDesc desc{w, h, ow, oh, Xess::QualityForScale(float(ow) / float(w)), hdr};
+    bool ok = true;
+    if (!xess->HasFeature(desc)) {
+        // The previous feature may still be in use by submitted work; `cmdbuf` stays open.
+        scheduler.WaitSubmitted();
+        xess->ReleaseFeature();
+        ok = xess->CreateFeature(desc);
+        reset = true;
+    }
+    if (ok) {
+        // XeSS reads its inputs as sampled images in ShaderReadOnlyOptimal; the games' images
+        // (and the motion vectors made above) are kept in General, so they go there and back.
+        const std::array<std::pair<vk::Image, vk::ImageAspectFlags>, 3> inputs = {{
+            {color.image, color.aspect},
+            {depth.image, depth.aspect},
+            {vk::Image(motion_image), vk::ImageAspectFlagBits::eColor},
+        }};
+        const auto transition = [&](vk::ImageLayout from, vk::ImageLayout to,
+                                    vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access,
+                                    vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access) {
+            std::array<vk::ImageMemoryBarrier2, 3> barriers;
+            for (size_t i = 0; i < inputs.size(); ++i) {
+                barriers[i] = vk::ImageMemoryBarrier2{
+                    .srcStageMask = src_stage,
+                    .srcAccessMask = src_access,
+                    .dstStageMask = dst_stage,
+                    .dstAccessMask = dst_access,
+                    .oldLayout = from,
+                    .newLayout = to,
+                    .image = inputs[i].first,
+                    .subresourceRange = {inputs[i].second, 0, 1, 0, 1},
+                };
+            }
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(barriers.size()),
+                                     .pImageMemoryBarriers = barriers.data()});
+        };
+        const auto all = vk::PipelineStageFlagBits2::eAllCommands;
+        const auto compute = vk::PipelineStageFlagBits2::eComputeShader;
+        const auto write = vk::AccessFlagBits2::eMemoryWrite;
+        const auto rw = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+        transition(vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal, all, write,
+                   compute, vk::AccessFlagBits2::eShaderRead);
+        // The jitter and motion vectors FSR 3 gets: render pixels, current to previous.
+        const auto& settings = BbSettings::Get();
+        const bool invert_jitter = settings.dlss_xess_invert_jitter.load() ^
+                                   BbToggle::Disabled(1u << 26);
+        const float sign = invert_jitter ? -1.0f : 1.0f;
+        ok = xess->Evaluate(cmdbuf, {
+            .color = color,
+            .depth = depth,
+            .motion = {vk::Image(motion_image), *motion_view, vk::Format::eR16G16Sfloat,
+                       vk::ImageAspectFlagBits::eColor, w, h},
+            .output = {vk::Image(output_image), *output_view, vk::Format::eR16G16B16A16Sfloat,
+                       vk::ImageAspectFlagBits::eColor, ow, oh},
+            .jitter_x = sign * jitter[0],
+            .jitter_y = sign * jitter[1],
+            .reset = reset,
+        });
+        transition(vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eGeneral, compute,
+                   vk::AccessFlagBits2::eNone, all, rw);
+    }
+    if (!ok) {
+        std::printf("Upscaler: XeSS failed; falling back to FSR 3.1\n");
+        BbSettings::Get().upscaler = BbSettings::UpscalerFsr3;
+        xess_failed = true; // EnsureResources creates the FSR 3 context next frame
         reset = true;
     }
     return ok;
